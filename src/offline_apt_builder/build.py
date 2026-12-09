@@ -1,4 +1,4 @@
-"""UI-independent build orchestration. Host APT is never used."""
+"""Build in Docker using Ubuntu mirror addresses discovered on the host."""
 
 from datetime import datetime, timezone
 from importlib.resources import files
@@ -15,6 +15,7 @@ import uuid
 from . import __version__
 from .archive import sevenzip
 from .inputs import validate_packages
+from .mirrors import CA_BUNDLE, host_mirrors, write_mirror_sources
 from .models import BuildError, BuildRequest, BuildResult, ProgressCallback, ProgressEvent
 from .packaging import package_bundle
 from .repository import sha256, verify_repository, write_checksums, write_json
@@ -22,6 +23,16 @@ from .runner import Runner, redact
 from .validator import validate
 
 MIN_FREE_BYTES = 256 * 1024**2
+
+
+def prepare_context(context):
+    context.mkdir()
+    resources = files("offline_apt_builder").joinpath("resources")
+    for name in ("Dockerfile.builder", "resolve.py", "apt_compatibility.py", "validation_plan.py"):
+        (context / name).write_bytes(resources.joinpath(name).read_bytes())
+    mirrors = write_mirror_sources(context / "sources", host_mirrors())
+    shutil.copyfile(CA_BUNDLE, context / "ca-certificates.crt")
+    return mirrors
 
 
 def check_host(arch: str) -> None:
@@ -106,10 +117,11 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
         bundle = work / "offline-apt"
         (bundle / "repo").mkdir(parents=True)
         context = work / "container-context"
-        context.mkdir()
         resources = files("offline_apt_builder").joinpath("resources")
-        for name in ("Dockerfile.builder", "resolve.py", "apt_compatibility.py", "validation_plan.py", "ubuntu.sources"):
-            (context / name).write_bytes(resources.joinpath(name).read_bytes())
+        mirrors = prepare_context(context)
+        report["mirrors"] = mirrors
+        for suite, addresses in mirrors.items():
+            event("prepare", f"{suite} mirror order: " + " → ".join(addresses))
         (bundle / "install.sh").write_bytes(resources.joinpath("install.sh").read_bytes())
         (bundle / "install.sh").chmod(0o755)
         (bundle / "packages.txt").write_text("\n".join(packages) + "\n")

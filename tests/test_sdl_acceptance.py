@@ -61,7 +61,7 @@ test -z "$(dpkg --audit)"
 '''
         if not prepared_image:
             docker('create', '--name', seed, '--pull', 'never', '--volume',
-                   f'{ROOT}/src/offline_apt_builder/resources/ubuntu.sources:/ubuntu.sources:ro',
+                   f'{ROOT}/tests/fixtures/ubuntu.sources:/ubuntu.sources:ro',
                    manifest['base_image']['id'], 'bash', '-c', seed_script)
             preparation = docker('start', '--attach', seed, check=False)
             (evidence / 'prepare.log').write_text(preparation.stdout)

@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 
 from .models import BuildError
+from .mirrors import CA_BUNDLE
 from .repository import sha256, write_json
 from .runner import Runner, redact
 from .resources.validation_plan import POLICY
@@ -91,14 +92,17 @@ def prepare_core(runner, bundle, base, name, scenario):
     if image.startswith('sha256:') and '\n' not in image:
         return image
     script = ('set -Eeuo pipefail\nexport DEBIAN_FRONTEND=noninteractive LC_ALL=C\n'
-              'cp /sources /etc/apt/sources.list.d/ubuntu.sources\n'
+              'cp /etc/apt/soozip/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources\n'
+              'export APT_CONFIG=/tmp/soozip-seed.conf\n'
+              'printf \'%s\\n\' \'Acquire::Retries "3";\' \'Acquire::https::CaInfo "/tmp/soozip-ca.crt";\' > "$APT_CONFIG"\n'
               'apt-get -o APT::Update::Error-Mode=any update\n'
               'apt-get --yes --no-remove --no-install-recommends --allow-downgrades install '
               + shlex.join(scenario['seed']) + '\napt-get check\ntest -z "$(dpkg --audit)"\n'
               'rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb\n')
     try:
         runner.run(['docker', 'create', '--name', name, '--pull', 'never', '--platform', 'linux/amd64',
-                    '--volume', f'{bundle}/repository-metadata/ubuntu.sources:/sources:ro', base, 'bash', '-c', script])
+                    '--volume', f'{bundle}/repository-metadata:/etc/apt/soozip:ro',
+                    '--volume', f'{CA_BUNDLE}:/tmp/soozip-ca.crt:ro', base, 'bash', '-c', script])
         runner.run(['docker', 'start', '--attach', name])
         code = int(runner.run(['docker', 'inspect', '--format', '{{.State.ExitCode}}', name], capture=True).strip())
         if code:

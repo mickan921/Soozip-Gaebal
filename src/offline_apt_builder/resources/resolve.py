@@ -80,7 +80,8 @@ def main():
         "APT::Get::Always-Include-Phased-Updates": "true",
         "APT::Update::Error-Mode": "any",
         "Acquire::Languages": "none",
-        "Acquire::Retries": "2",
+        "Acquire::Retries": "3",
+        "Acquire::https::CaInfo": "/etc/apt/soozip-ca.crt",
         "Acquire::http::Timeout": "30",
         "Acquire::https::Timeout": "30",
         "APT::Sandbox::User": "root",
@@ -154,7 +155,11 @@ def main():
     # Every downloaded byte is checked against the authenticated indexes below.
     downloads = [f'{p.name}={p.version}' for p in resolved]
     for offset in range(0, len(downloads), 100):
-        run(['apt-get', 'download', *downloads[offset:offset + 100]], cwd=repo)
+        try:
+            run(['apt-get', 'download', *downloads[offset:offset + 100]], cwd=repo)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"APT download failed for batch {offset // 100 + 1}. "
+                               "See the APT errors above and the mirror order in the build log.") from exc
     planned = {p.name: p for p in resolved}
     packages = []
     seen = set()
@@ -191,8 +196,7 @@ def main():
     (repo / "Packages.gz").write_bytes(gzip.compress(index, mtime=0))
     (repo / "Packages.xz").write_bytes(lzma.compress(index))
     releases = bundle / "repository-metadata"
-    releases.mkdir()
-    shutil.copyfile("/etc/apt/sources.list.d/ubuntu.sources", releases / "ubuntu.sources")
+    shutil.copytree("/etc/apt/soozip", releases)
     metadata = []
     for path in sorted((state / "lists").glob("*InRelease")):
         shutil.copyfile(path, releases / path.name)
@@ -215,7 +219,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"RESOLUTION FAILED: {exc}", file=sys.stderr, flush=True)
+        print(f"APT BUNDLE FAILED: {exc}", file=sys.stderr, flush=True)
         sys.exit(1)
     finally:
         # Restrict ownership repair to this build's mounted workspace.

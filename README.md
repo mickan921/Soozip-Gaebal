@@ -505,11 +505,15 @@ without sudo. Desktop apps keep their original group permissions until the
 login session is refreshed. The portable Soozip installer performs this group
 setup automatically when Docker access is unavailable.
 
-Soozip uses `http://kr.archive.ubuntu.com/ubuntu/` for Ubuntu `noble` and
-`noble-updates` packages, and `http://security.ubuntu.com/ubuntu/` for
-`noble-security`. These sources are used in its Docker tooling and package
-resolver; the host machine's APT sources are not modified. Ubuntu archive
-signatures are verified before downloads.
+At the start of each APT build, Soozip reads the online machine's enabled Ubuntu
+HTTP(S) mirrors using APT. This includes entries in `/etc/apt/sources.list`
+and active `.list` and `.sources` files in `/etc/apt/sources.list.d/`.
+If you select Kakao on that machine, the next build uses Kakao first for the
+pockets configured there. The build log shows the mirror order for each pocket.
+Docker tooling, package downloads and online preparation of validation images
+use that order. APT can retry failed requests and use the next mirror, with
+Ubuntu's official servers as fallbacks. The builder uses the Ubuntu archive
+keyring and checks package hashes against the authenticated indexes.
 
 Install the CLI in a virtual environment on the online workstation:
 
@@ -709,6 +713,11 @@ caused by changing target package state before installation.
 
 ### Validation status for this release
 
+Version 0.5.4 follows the online Ubuntu machine's APT mirror selection and
+adds automatic fallback to Ubuntu's official archives. Archive creation verifies
+every file by extracting batches of up to 128 MiB, or one larger file at a time.
+The output disk still needs room for the archive.
+
 Version 0.5.3 makes compatibility validation mandatory in ordinary Soozip APT builds. New bundles include relevant alternative providers and record the required installation and desktop dependency scenarios. Gaebal displays this coverage while preserving the 0.5.2 provider-retention behavior and support for known legacy bundles. The SDL and JACK2 preparation downloads have been retired; existing local SDL copies remain usable.
 
 The APT release gate below requires the completed current-policy SDL matrix and current portable clients. It fails on missing matrix evidence, failing tests, or skipped required suites:
@@ -818,7 +827,7 @@ these results are not a guarantee for every customized destination image.
 | Docker socket permission denied | Rerun Soozip's installer to configure Docker access, fully log out and back in or reboot, then verify `docker info` without sudo before opening Soozip |
 | Gaebal exit 141 after reading local package lists | Rebuild the bundle with Soozip 0.4.2 and use matching Gaebal 0.4.2; an old installer could close its APT policy pipe early. This is separate from checksum corruption |
 | Package unavailable/ambiguous | Check the exact Ubuntu package name or specify a concrete provider; third-party repositories are not supported |
-| Network or mirror failure | Check online connectivity/proxy configuration and rebuild; partial results are not published |
+| Network or mirror failure | Check the mirror order and APT error in the build log. Configure the Ubuntu mirror on the online workstation and start a new build to pick up changes. |
 | Insufficient disk | Free space in `/tmp`, Docker storage, and the output filesystem, then rebuild |
 | Offline test failed | Read the saved report, validation log, and build log; unsupported maintainer scripts may need VM validation |
 | Checksum failure | Transfer a fresh archive/checksum pair through the approved process |

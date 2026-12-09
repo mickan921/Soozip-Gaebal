@@ -7,9 +7,11 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .archive import extract_archive, inventory, run7
+from .archive import inventory, parse_listing, run7
 from .repository import sha256
 from .models import BuildError
+
+VERIFY_BATCH_BYTES = 128 * 1024**2
 
 
 def publish_file(source: Path, destination: Path) -> None:
@@ -28,6 +30,40 @@ def publish_file(source: Path, destination: Path) -> None:
         source.unlink()
 
 
+def verify_roundtrip(archive, root_name, expected, scratch):
+    """Extract and compare every member, releasing each batch before the next."""
+    entries = parse_listing(run7(["l", "-slt", "-p", "--", str(archive)]))
+    members = {f"{root_name}/{path}": digest for path, digest in expected.items()}
+    members[root_name] = "directory"
+    if entries.keys() != members.keys() or any(
+            directory != (members[name] == "directory") for name, (directory, _) in entries.items()):
+        raise BuildError("Archive entries differ from the source inventory.")
+
+    def verify_batch(names, size):
+        if shutil.disk_usage(scratch).free < size:
+            raise BuildError(f"Archive verification needs {size:,} temporary free bytes for this batch.")
+        with tempfile.TemporaryDirectory(dir=scratch) as restored:
+            run7(["x", "-y", "-spd", "-p", "-o" + restored, "--", str(archive), *names])
+            actual = {name: digest for name, digest in inventory(Path(restored)).items() if digest != "directory"}
+            if actual != {name: members[name] for name in names}:
+                raise BuildError("Archive round-trip SHA-256 verification failed.")
+
+    run7(["t", "-p", "--", str(archive)])
+    batch = []
+    batch_bytes = 0
+    for name, (directory, size) in entries.items():
+        if directory:
+            continue
+        if batch and (batch_bytes + size > VERIFY_BATCH_BYTES or len(batch) >= 256):
+            verify_batch(batch, batch_bytes)
+            batch = []
+            batch_bytes = 0
+        batch.append(name)
+        batch_bytes += size
+    if batch:
+        verify_batch(batch, batch_bytes)
+
+
 def package_bundle(bundle: Path, output: Path, name: str) -> tuple[Path, Path, str]:
     if not name.endswith(".7z"):
         raise ValueError("Bundle archives must use .7z")
@@ -41,22 +77,16 @@ def package_bundle(bundle: Path, output: Path, name: str) -> tuple[Path, Path, s
     partial_sum = partial.with_suffix(".sha256.part")
     published = False
     try:
-        required = 2 * sum(p.stat().st_size for p in bundle.rglob("*") if p.is_file()) + 64 * 1024**2
-        if shutil.disk_usage(tempfile.gettempdir()).free < required:
-            raise BuildError(f"Archive verification requires {required:,} temporary free bytes.")
         partial.unlink()  # 7zz must create a new archive, not update an empty file.
         with tempfile.TemporaryDirectory(prefix="offline-apt-pack-") as temporary_root:
             staging = Path(temporary_root)
             root_name = 'offline-pip' if bundle.name == 'offline-pip' else 'offline-apt'
-            source = staging / root_name
             before = inventory(bundle)
-            shutil.copytree(bundle, source)
+            # Give arbitrary input directories the canonical transport name.
+            # 7-Zip follows this private alias; inventory rejects links inside the payload.
+            (staging / root_name).symlink_to(bundle.resolve(), target_is_directory=True)
             run7(["a", "-t7z", "-m0=lzma2", "-mx=5", "-ms=off", str(partial), root_name], cwd=staging)
-            extracted = staging / "roundtrip"
-            extracted.mkdir()
-            restored = extract_archive(partial, extracted, check_suffix=False)
-            if inventory(restored) != before:
-                raise ValueError("Archive round-trip verification failed")
+            verify_roundtrip(partial, root_name, before, staging)
         digest = sha256(partial)
         partial_sum.write_text(f"{digest}  {name}\n", encoding="utf-8")
         for path in (partial, partial_sum):

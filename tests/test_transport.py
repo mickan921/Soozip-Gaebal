@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from offline_apt_builder.archive import extract_archive, parse_listing, verify_sidecar, run7
+from offline_apt_builder.archive import extract_archive, inventory, parse_listing, verify_sidecar, run7
 from offline_apt_builder.install import install, preview, verify_bundle, trusted_installer
 from offline_apt_builder.models import BuildError, InstallPlan, PackageAction
-from offline_apt_builder.packaging import package_bundle
+from offline_apt_builder.packaging import package_bundle, verify_roundtrip
 from offline_apt_builder.repository import write_checksums, write_json
 from test_core import repository_fixture
 
@@ -31,6 +31,22 @@ def valid_bundle(root):
 
 
 class TransportTests(unittest.TestCase):
+    def test_pack_roundtrips_with_less_scratch_than_the_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "offline-apt"
+            bundle.mkdir()
+            (bundle / "empty").mkdir()
+            for i in range(6):
+                (bundle / f"package {i}.deb").write_bytes(bytes([i]) * 2048)
+            with patch("offline_apt_builder.packaging.VERIFY_BATCH_BYTES", 4096), patch(
+                    "offline_apt_builder.packaging.shutil.disk_usage", return_value=SimpleNamespace(free=4096)):
+                archive, _, _ = package_bundle(bundle, root, "bounded.7z")
+            changed = inventory(bundle)
+            changed["package 0.deb"] = changed["package 1.deb"]
+            with self.assertRaisesRegex(BuildError, "round-trip SHA-256"):
+                verify_roundtrip(archive, bundle.name, changed, root)
+
     def test_actual_encrypted_and_symlink_archives_are_rejected(self):
         for kind in ('encrypted', 'symlink'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:

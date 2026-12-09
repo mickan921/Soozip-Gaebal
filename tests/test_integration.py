@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import uuid
 
-from offline_apt_builder.build import build, check_host
+from offline_apt_builder.build import build, check_host, prepare_context
 from offline_apt_builder.models import BuildError, BuildRequest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +61,8 @@ def prepare_installer_fixtures(cls):
     docker("pull", "--platform", "linux/amd64", "ubuntu:24.04")
     image = json.loads(docker("image", "inspect", "--format", "{{json .}}", "ubuntu:24.04").stdout)
     cls.base = image["Id"]
-    context = ROOT / "src/offline_apt_builder/resources"
+    context = cls.workspace / "container-context"
+    prepare_context(context)
     docker("build", "--platform", "linux/amd64", "--build-arg", "BASE_IMAGE=" + image["RepoDigests"][0],
            "--file", str(context / "Dockerfile.builder"), "--tag", cls.image, str(context))
     docker("run", "--rm", "--network", "none", "--volume", f"{ROOT}:/source:ro",
