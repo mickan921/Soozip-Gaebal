@@ -5,21 +5,26 @@ import json
 from pathlib import Path
 import signal
 import sys
+from threading import Lock
 
 from .archive import extract_archive, verify_sidecar
 from .build import build
 from .inputs import read_packages
-from .install import install, preview, verify_bundle
-from .models import BuildRequest
-from .models import PipBuildRequest, PipInstallTarget
+from .install import _install_verified, _preview_verified, verify_bundle
+from .models import BuildRequest, PipBuildRequest, PipInstallTarget
 from .pip_inputs import read_requirements
 from .pip_build import build_pip
-from .pip_install import preview_pip, install_pip, discover_interpreters
+from .pip_install import _preview_pip_verified, _install_pip_verified, discover_interpreters
 from .runner import redact
 
 
+_output_lock = Lock()
+
+
 def emit(kind, **data):
-    print(json.dumps({'type': kind, **data}, default=str), flush=True)
+    # Log records from several validation threads share stdout with progress.
+    with _output_lock:
+        print(json.dumps({'type': kind, **data}, default=str), flush=True)
 
 
 def main(argv=None):
@@ -57,22 +62,27 @@ def main(argv=None):
             emit('bundle', manifest=manifest, bundle=str(bundle), integrity='Verified',
                  validation=(json.loads((bundle / 'test-report.json').read_text()) if kind == 'apt' else None),
                  interpreters=discover_interpreters(manifest['target']['python_version']) if kind == 'pip' and args.operation == 'inspect' else [])
-            if args.operation == 'inspect':
+            if args.operation == 'inspect' and not (kind == 'apt' and request.get('preview_apt')):
                 emit('result', status='VERIFIED')
             else:
-                plan = preview_pip(bundle, pip_target(request), emit) if kind == 'pip' else preview(bundle, emit)
+                emit('progress', stage='preview', message='Checking the planned package changes…')
+                plan = (_preview_pip_verified(bundle, pip_target(request), emit) if kind == 'pip'
+                        else _preview_verified(bundle, emit))
                 emit('plan', **asdict(plan))
                 emit('result', status='READY')
         else:
+            upgrades = request.get('upgrades', False)
+            downgrades = request.get('downgrades', False)
+            if not isinstance(upgrades, bool) or not isinstance(downgrades, bool):
+                raise ValueError('Upgrade and downgrade approvals must be boolean values.')
             bundle = Path(request['bundle'])
             manifest = verify_bundle(bundle)
             if manifest.get('bundle_type') == 'pip':
                 target = pip_target(request)
-                install_pip(bundle, target, request['approval_token'], request.get('upgrades', False), request.get('downgrades', False), emit)
+                _install_pip_verified(bundle, target, request['approval_token'], upgrades, downgrades, emit)
                 emit('result', status='INSTALLED', venv=str(target.venv))
             else:
-                install(bundle, request['approval_token'], request.get('upgrades', False),
-                    request.get('downgrades', False), emit)
+                _install_verified(bundle, request['approval_token'], upgrades, downgrades, emit)
                 emit('result', status='INSTALLED')
         return 0
     except KeyboardInterrupt:

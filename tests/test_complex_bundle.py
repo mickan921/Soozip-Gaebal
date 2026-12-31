@@ -138,7 +138,7 @@ class ComplexBundleTests(unittest.TestCase):
             self.shell(f"mkdir -p {request['workspace']}; chmod 777 {request['workspace']}")
         self.assertEqual(privileged, operation == 'install')
         worker = self.window.worker
-        worker.buffer = b''
+        worker.buffer.clear()
         worker.completed_once = False
         worker.start('docker', ['exec', '--user', '0' if privileged else '65534', self.container,
                                '/client/offline-apt-worker', operation, '--request', json.dumps(request)])
@@ -149,8 +149,7 @@ class ComplexBundleTests(unittest.TestCase):
         self.events.clear()
 
         def complete(code):
-            # APT import now verifies the archive before automatically starting
-            # its transaction preview. Wait for the complete UI operation.
+            # APT import and transaction preview share a single worker.
             if self.window.busy:
                 return
             codes.append(code)

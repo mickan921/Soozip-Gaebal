@@ -65,19 +65,27 @@ class PipDesktopTests(unittest.TestCase):
         for kind in ('apt', 'pip'):
             with self.subTest(kind=kind):
                 w = GaebalWindow()
-                w.operation = 'inspect'
                 manifest = {'build_id': 'fixture', 'requested': ['example'], 'bundle_type': kind,
                             'target': {'python_version': '3.12'}}
                 with patch.object(w.worker, 'launch') as launch:
+                    w.load_bundle('/input.7z')
+                    self.assertEqual(launch.call_args.args[0], 'inspect')
+                    self.assertTrue(launch.call_args.args[1]['preview_apt'])
+                    launch.reset_mock()
                     w.on_event({'type': 'bundle', 'bundle': '/bundle', 'manifest': manifest,
                                 'interpreters': [{'path': '/usr/bin/python3', 'version': '3.12.3'}]})
-                    w.on_event({'type': 'result', 'status': 'VERIFIED'})
+                    if kind == 'apt':
+                        w.on_event({'type': 'plan', 'approval_token': 'a'*64, 'blockers': [], 'actions': [
+                            {'name': 'example', 'action': 'install', 'old_version': '', 'new_version': '1'}]})
+                    w.on_event({'type': 'result', 'status': 'VERIFIED' if kind == 'pip' else 'READY'})
                     w.finished(0)
+                    launch.assert_not_called()
                     if kind == 'pip':
-                        launch.assert_not_called()
                         self.assertFalse(w.install_button.isEnabled())
                         w.preview_environment()
-                    self.assertEqual(launch.call_args.args[0], 'preview')
+                        self.assertEqual(launch.call_args.args[0], 'preview')
+                    else:
+                        self.assertTrue(w.install_button.isEnabled())
                 w.finished(1)
                 w.close()
 

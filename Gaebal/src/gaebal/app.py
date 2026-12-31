@@ -89,6 +89,7 @@ class GaebalWindow(BaseWindow):
         self.bundle = None
         self.table.setRowCount(0)
         self.summary.setText(filename)
+        self.pip_controls.hide()
         for checkbox in (self.upgrades, self.downgrades):
             checkbox.setChecked(False)
             checkbox.setEnabled(False)
@@ -102,8 +103,7 @@ class GaebalWindow(BaseWindow):
         except OSError as exc:
             self.on_event({'type': 'error', 'message': f'Cannot prepare bundle workspace: {exc}. Check free space and folder permissions, then reopen the bundle.'})
             return
-        self.pip_controls.hide()
-        self.start('inspect', {'archive': filename, 'workspace': self.workspace.name})
+        self.start('inspect', {'archive': filename, 'workspace': self.workspace.name, 'preview_apt': True})
 
     def choose_python(self):
         filename, _ = QFileDialog.getOpenFileName(self, 'Select installed Python executable')
@@ -219,10 +219,18 @@ class GaebalWindow(BaseWindow):
         super().finished(code)
         if code or not self.succeeded or was_installing:
             self.plan = None
-        if operation == 'inspect' and self.succeeded and self.bundle:
-            if self.kind == 'apt':
-                self.start('preview', {'bundle': self.bundle})
-                return
+        if operation == 'inspect' and not self.succeeded:
+            # Cancellation can arrive after extraction, even during the APT
+            # preview. An unsuccessful open cannot be reused for installation.
+            self.bundle = None
+            self.pip_controls.hide()
+            if self.workspace:
+                try:
+                    self.workspace.cleanup()
+                    self.workspace = None
+                except OSError as exc:
+                    self.logs.appendPlainText(f'Could not remove temporary workspace {self.workspace.name}: {exc}')
+        if operation == 'inspect' and self.succeeded and self.bundle and self.kind == 'pip':
             self.status.setText('Verified — select a Python environment, then review package changes.')
         actions = self.plan['actions'] if self.plan else []
         self.upgrades.setEnabled(any(a['action'] == 'upgrade' for a in actions))

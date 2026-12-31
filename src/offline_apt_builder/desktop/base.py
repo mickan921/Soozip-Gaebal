@@ -17,7 +17,7 @@ class Worker(QProcess):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.buffer = b''
+        self.buffer = bytearray()
         self.completed_once = False
         self.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self.readyReadStandardOutput.connect(self.consume)
@@ -53,16 +53,20 @@ class Worker(QProcess):
             self.message.emit({'type': 'log', 'message': line.decode(errors='replace')})
 
     def consume(self):
-        self.buffer += bytes(self.readAllStandardOutput())
-        while b'\n' in self.buffer:
-            line, self.buffer = self.buffer.split(b'\n', 1)
-            self.dispatch(line)
+        # A large manifest can span hundreds of QProcess reads. Scan only
+        # the new bytes and decode once the entire JSON record has arrived.
+        *lines, tail = bytes(self.readAllStandardOutput()).split(b'\n')
+        for line in lines:
+            self.buffer.extend(line)
+            self.dispatch(self.buffer)
+            self.buffer.clear()
+        self.buffer.extend(tail)
 
     def done(self, code, status):
         self.consume()
         if self.buffer:
             self.dispatch(self.buffer)
-            self.buffer = b''
+            self.buffer.clear()
         self.consume_errors()
         if status == QProcess.ExitStatus.CrashExit:
             self.message.emit({'type': 'error', 'message': 'Worker exited unexpectedly. Review Details and retry.'})
@@ -70,7 +74,7 @@ class Worker(QProcess):
         self.complete(code)
 
     def launch(self, operation, request, privileged=False):
-        self.buffer = b''
+        self.buffer.clear()
         self.completed_once = False
         if getattr(sys, 'frozen', False):
             command = [str(Path(sys.executable).with_name('offline-apt-worker'))]
@@ -165,7 +169,7 @@ class BaseWindow(QMainWindow):
         try:
             self.on_event(event)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
-            BaseWindow.on_event(self, {'type': 'error', 'message': 'Invalid worker response. Review Details and retry.'})
+            self.on_event({'type': 'error', 'message': 'Invalid worker response. Review Details and retry.'})
 
     def on_event(self, event):
         kind = event.get('type')

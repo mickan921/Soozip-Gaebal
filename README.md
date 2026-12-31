@@ -246,13 +246,12 @@ packages. Do not disable removal protection or manually uninstall desktop
 packages to make the bundle fit. Genuine package conflicts, holds, or unsupported
 vendor versions may still need local diagnosis.
 
-Gaebal 0.5.3 accepts current APT bundles and the exact known installer shipped in
-0.4.2–0.5.1 bundles. It verifies the original archive, checksums and validation
-evidence without rewriting them, then uses its own updated installer for the
-fresh local preview and installation. Updating Gaebal alone therefore fixes the
-JACK2 selection problem with the existing 0.5.1 SDL bundle. Soozip 0.5.2 embeds
-the updated installer in newly built bundles. Unknown or modified installers
-remain rejected. Pip bundles retain their separate matching-installer checks.
+Update **both clients to 0.5.6** before transferring newly built bundles. Gaebal
+also recognizes the exact APT installers shipped in 0.4.2–0.5.5 and previous
+pip installers by SHA-256. It checks the original files and validation evidence,
+then runs its own trusted installer for preview and installation. Existing 0.5.1
+SDL bundles retain the JACK2 compatibility fix when opened with updated Gaebal.
+Unknown or modified installers remain rejected.
 
 ### Update, customize, or remove an app
 
@@ -563,7 +562,15 @@ Package files support whitespace-separated names, blank lines, and `#` comments.
 
 Successful JSON results contain `status`, `archive`, `checksum`, `sha256`, `package_count`, `size_bytes`, `report`, and optional `workdir`. Build failures return `status: FAILED`, an error, and a report path when available. Exit status is 0 for a completed VALIDATED or explicitly UNTESTED build, 1 for build/input failures, 2 for command-line syntax errors, and 130 for cancellation. Argument-parser errors use stderr.
 
-The builder reports preparation → resolution/download → index verification → offline testing → packaging, including archive integrity and extracted round-trip verification. It checks initial free space, estimates download space before fetching, and checks output capacity before packaging. Docker's separate storage capacity may still cause an actionable Docker failure.
+Soozip reports preparation, resolution and download, index checks, and offline
+testing. Packaging shows four stages. **Inventory** rechecks the validated files.
+**Archive** compresses metadata with fast LZMA2 level 1 and stores already
+compressed `.deb` and `.whl` files directly. **Verify** tests the archive and
+compares extracted files with the SHA-256 inventory in bounded batches.
+**Finalize** writes the companion checksum and publishes both files. The build
+report records elapsed wall time for each stage in `stage_seconds`, including
+time spent in a failed stage. Allow space on the output disk for the final
+archive and a temporary copy of its compressed metadata.
 
 ## Transfer and install
 
@@ -643,6 +650,13 @@ There is no rollback of package maintainer scripts or completed package changes 
 
 Tests run inside Docker on the online computer. Reference package states come from authenticated Ubuntu metadata; neither computer's installed inventory is imported. Desktop models exercise APT dependencies without claiming to boot a desktop. Provider families are tested independently, not in every possible combination. Gaebal still previews the actual offline destination.
 
+Soozip runs up to four independent APT scenarios concurrently. It budgets two
+CPUs, 2 GiB of available memory and 4 GiB of free Docker storage per worker,
+falling back to one worker when resources are limited or cannot be measured.
+The test report records the worker limit and lists results in validation-plan
+order. Individual logs are in `logs/scenarios/` and the combined log is in
+`logs/validation.log`. A failure stops the remaining tests and blocks publication.
+
 Temporary test containers are removed on completion, handled failure and cancellation. Build workspaces are removed unless `--keep-workdir` is explicitly set. Finished bundles, logs and reports remain. Ubuntu base images and prepared older-core images are cached; the latter use `soozip-validation-core` tags keyed by the base image, profile and authenticated index hashes. Cached images consume disk space and can be removed through Docker when no build is running. Abrupt power loss or forced termination can leave temporary resources requiring manual cleanup.
 
 Schema-2 bundles declare the optional `ubuntu-desktop-providers-v1` validation policy, with a checksummed `validation-plan.json`, desktop reference states and per-scenario evidence in `test-report.json`. Gaebal verifies all declared scenarios and displays coverage. Known older bundles remain supported with their legacy clean-container coverage labeled explicitly. Pip validation is unchanged.
@@ -712,6 +726,19 @@ Confirm the offline VM has no separately installed Python packages, Docker, or
 caused by changing target package state before installation.
 
 ### Validation status for this release
+
+Version 0.5.6 refreshes APT pin priorities after simulation and checks for
+changes to holds and preferences throughout preview. It handles Ubuntu's phased
+update labels, rejects incomplete validation evidence and requires explicit
+boolean approvals. Interrupted archive publication rolls back the files it
+created. Cancelling an import in Gaebal releases the extracted workspace.
+
+Version 0.5.5 speeds up archive creation for APT and pip. Gaebal checks the
+archive listing, extracts once with CRC checks and verifies the internal
+SHA-256 inventory. APT inspection and preview now share one worker. Pip still
+waits for environment selection. The APT installer batches policy and package
+status lookups, rechecks the privileged staging copy and still requires a
+matching approved transaction. Package removals remain forbidden.
 
 Version 0.5.4 follows the online Ubuntu machine's APT mirror selection and
 adds automatic fallback to Ubuntu's official archives. Archive creation verifies

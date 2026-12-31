@@ -121,21 +121,49 @@ export APT_CONFIG="$tmp/apt.conf"
 echo 'Integrity: verified SHA-256 checksums; the local repository uses trusted=yes.'
 echo '[2/4] Loading the local-only APT repository...'
 apt-get update
-stage=policy
+# Query each group in bounded batches. Bind a priority to both the package
+# header and version; two unrelated packages often have the same version.
+declare -A priorities=() package_status=() package_version=() binary_name=()
+load_policy() {
+  local name version priority key
+  # A missing or newly forbidden version after simulation must not inherit
+  # the priority from the preliminary check of the requested targets.
+  priorities=()
+  while (($#)); do
+    apt-cache policy "${@:1:256}" | awk '
+      /^[^[:space:]]+:$/ { name=$1; sub(/:$/, "", name); next }
+      !name { next }
+      { sub(/[[:space:]]+\(phased [0-9]+%\)$/, "") }
+      $1 == "***" && NF == 3 && $3 ~ /^-?[0-9]+$/ { print name "\t" $2 "\t" $3; next }
+      NF == 2 && $2 ~ /^-?[0-9]+$/ { print name "\t" $1 "\t" $2 }
+    ' > "$tmp/policy"
+    while IFS=$'\t' read -r name version priority; do
+      key="${name%:amd64}=$version"
+      if [[ ! -v priorities[$key] ]]; then priorities[$key]=$priority; fi
+    done < "$tmp/policy"
+    shift "$(( $# > 256 ? 256 : $# ))"
+  done
+}
 check_policy() {
   local name="$1" version="$2" priority
-  # Consume all policy output: exiting awk on a match can SIGPIPE apt-cache
-  # and abort the installer with exit 141 under pipefail on larger systems.
-  priority="$(apt-cache policy "$name" | awk -v version="$version" '
-    !found && $1 == version && NF == 2 { priority=$2; found=1 }
-    !found && $1 == "***" && $2 == version { priority=$3; found=1 }
-    END { if (found) print priority }')"
+  priority="${priorities[${name%:amd64}=$version]:-}"
   [[ "$priority" =~ ^-?[0-9]+$ ]] || fail "Cannot determine target APT policy for $name=$version."
   ((priority > 0)) || fail "Target APT pinning forbids $name=$version (priority $priority)."
 }
-for target in "${targets[@]}"; do
-  check_policy "${target%%=*}" "${target#*=}"
-done
+# A complete snapshot distinguishes absent packages from a failed query.
+# Refresh it after installation, never across a transaction boundary.
+load_status() {
+  local name status version key
+  package_status=() package_version=() binary_name=()
+  dpkg-query -W -f='${binary:Package}\t${db:Status-Status}\t${Version}\n' > "$tmp/status"
+  while IFS=$'\t' read -r name status version; do
+    [[ "$name" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || fail 'Invalid dpkg package record.'
+    key="${name%:amd64}"
+    package_status[$key]=$status
+    package_version[$key]=$version
+    binary_name[$key]=$name
+  done < "$tmp/status"
+}
 state_fingerprint() {
   {
     sha256sum /var/lib/dpkg/status
@@ -148,10 +176,19 @@ state_fingerprint() {
     apt-mark showhold | sort
   } | sha256sum | awk '{print $1}'
 }
-stage=preview
+stage=policy
 state_before="$(state_fingerprint)"
+load_policy "${targets[@]%%=*}"
+for target in "${targets[@]}"; do
+  check_policy "${target%%=*}" "${target#*=}"
+done
+stage=preview
+load_status
 apt-mark showhold | sed 's/:.*//' > "$tmp/holds"
+declare -A held=() planned=()
+while IFS= read -r name; do held[$name]=1; done < "$tmp/holds"
 echo '[3/4] Planned changes:'
+
 # APT's default alternative can conflict with an installed provider even when
 # another bundled provider works. Retain every proposed removal explicitly and
 # retry, without ever permitting removals or changing package state to plan.
@@ -178,9 +215,8 @@ for attempt in 0 1 2 3 4; do
   added=0
   while IFS= read -r name; do
     [[ "$name" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || continue
-    current="$(dpkg-query -W -f='${binary:Package}\t${db:Status-Status}' "$name" 2>/dev/null || true)"
-    [[ "${current#*$'\t'}" == installed ]] || continue
-    canonical="${current%%$'\t'*}"
+    [[ "${package_status[${name%:amd64}]:-}" == installed ]] || continue
+    canonical="${binary_name[${name%:amd64}]}"
     [[ "$canonical" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || continue
     # Never let a retry override an explicitly requested exact version.
     [[ -z "${requested[${canonical%%:*}]:-}" && -z "${preserved[$canonical]:-}" ]] || continue
@@ -206,19 +242,24 @@ awk '$1 == "Inst" { ver=$0; sub(/^[^(]*\(/,"",ver); sub(/ .*/,"",ver); print $2 
 : > "$tmp/upgrades"
 : > "$tmp/downgrades"
 : > "$tmp/actions"
+stage=policy
+cut -f1 "$tmp/changes" > "$tmp/changed-names"
+mapfile -t changed_names < "$tmp/changed-names"
+load_policy "${changed_names[@]}"
+stage=preview
 while IFS=$'\t' read -r name new; do
   [[ -n "$name" ]] || continue
   [[ "$new" =~ ^[a-zA-Z0-9.+:~_-]+$ ]] || fail 'Cannot parse APT simulation; refusing installation.'
   stage=policy
   check_policy "$name" "$new"
   stage=preview
-  current="$(dpkg-query -W -f='${db:Status-Status}\t${Version}' "$name" 2>/dev/null || true)"
   old=''
-  case "${current%%$'\t'*}" in
+  case "${package_status[${name%:amd64}]:-}" in
     installed|unpacked|half-configured|half-installed|triggers-pending|triggers-awaited)
-      old="${current#*$'\t'}" ;;
+      old="${package_version[${name%:amd64}]}" ;;
   esac
-  if grep -Fxq "${name%%:*}" "$tmp/holds"; then
+  planned["$name"]=1
+  if [[ -n "${held[${name%%:*}]:-}" ]]; then
     fail "Changing held package $name is forbidden."
   fi
   action=install
@@ -239,25 +280,27 @@ done < "$tmp/changes"
 awk '$1 == "Conf" { ver=$3; sub(/^\(/,"",ver); sub(/\)$/,"",ver); print $2 "\t" ver }' "$tmp/simulation" > "$tmp/configures"
 while IFS=$'\t' read -r name new; do
   [[ -n "$name" ]] || continue
-  if awk -F '\t' -v name="$name" '$2 == name { found=1 } END { exit !found }' "$tmp/actions"; then continue; fi
+  [[ -z "${planned[$name]:-}" ]] || continue
+  planned["$name"]=1
   [[ "$new" =~ ^[a-zA-Z0-9.+:~_-]+$ ]] || fail 'Cannot parse APT configuration plan; refusing installation.'
-  if grep -Fxq "${name%%:*}" "$tmp/holds"; then fail "Changing held package $name is forbidden."; fi
-  current="$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
+  if [[ -n "${held[${name%%:*}]:-}" ]]; then fail "Changing held package $name is forbidden."; fi
+  current="${package_version[${name%:amd64}]:-}"
   printf 'PLAN\t%s\tconfigure\t%s\t%s\n' "$name" "$current" "$new" >> "$tmp/actions"
 done < "$tmp/configures"
 # Exact versions that APT will leave untouched still belong in the UI preview.
 for target in "${targets[@]}"; do
   name="${target%%=*}"
-  if awk -F '\t' -v name="$name" '$2 == name || $2 == name ":amd64" { found=1 } END { exit !found }' "$tmp/actions"; then continue; fi
+  [[ -z "${planned[$name]:-}${planned[$name:amd64]:-}" ]] || continue
+  planned["$name"]=1
   expected="${target#*=}"
-  current="$(dpkg-query -W -f='${db:Status-Status}\t${Version}' "$name" 2>/dev/null || true)"
-  [[ "$current" == "installed"$'\t'"$expected" ]] || fail "APT did not plan installation of $name=$expected. Reopen the bundle after resolving the package state."
+  [[ "${package_status[$name]:-}" == installed && "${package_version[$name]:-}" == "$expected" ]] || fail "APT did not plan installation of $name=$expected. Reopen the bundle after resolving the package state."
   printf 'PLAN\t%s\tkeep\t%s\t%s\n' "$name" "$expected" "$expected" >> "$tmp/actions"
 done
 # Show retained providers in the review even when their versions do not change.
 for name in "${preserved_packages[@]}"; do
-  if awk -F '\t' -v name="$name" '$2 == name || $2 == name ":amd64" || $2 ":amd64" == name { found=1 } END { exit !found }' "$tmp/actions"; then continue; fi
-  current="$(dpkg-query -W -f='${Version}' "$name")"
+  key="${name%:amd64}"
+  [[ -z "${planned[$key]:-}${planned[$key:amd64]:-}" ]] || continue
+  current="${package_version[$key]}"
   printf 'PLAN\t%s\tkeep\t%s\t%s\n' "$name" "$current" "$current" >> "$tmp/actions"
 done
 [[ "$(state_fingerprint)" == "$state_before" ]] || fail 'Target state changed during preview; review again.'
@@ -314,14 +357,14 @@ else
   echo 'All requested package versions are already installed; no package changes needed.'
 fi
 apt-get check
+load_status
 for name in "${preserved_packages[@]}"; do
-  [[ "$(dpkg-query -W -f='${db:Status-Status}' "$name")" == installed ]] || fail "Retained package $name is not fully installed."
+  [[ "${package_status[${name%:amd64}]:-}" == installed ]] || fail "Retained package $name is not fully installed."
 done
 for target in "${targets[@]}"; do
   name="${target%%=*}"
   expected="${target#*=}"
-  current="$(dpkg-query -W -f='${db:Status-Status}\t${Version}' "$name")"
-  [[ "$current" == "installed"$'\t'"$expected" ]] || fail "Requested package/provider $name is not fully installed at $expected."
+  [[ "${package_status[$name]:-}" == installed && "${package_version[$name]:-}" == "$expected" ]] || fail "Requested package/provider $name is not fully installed at $expected."
   printf 'INSTALLED\t%s\t%s\n' "$name" "$expected"
 done
 echo 'SUCCESS: requested packages and providers installed; APT dependency check passed.'

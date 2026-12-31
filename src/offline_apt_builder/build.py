@@ -18,8 +18,8 @@ from .inputs import validate_packages
 from .mirrors import CA_BUNDLE, host_mirrors, write_mirror_sources
 from .models import BuildError, BuildRequest, BuildResult, ProgressCallback, ProgressEvent
 from .packaging import package_bundle
-from .repository import sha256, verify_repository, write_checksums, write_json
-from .runner import Runner, redact
+from .repository import final_inventory, inventory, verify_repository, write_checksums, write_json
+from .runner import Runner, StageTimer, redact
 from .validator import validate
 
 MIN_FREE_BYTES = 256 * 1024**2
@@ -61,6 +61,48 @@ def check_host(arch: str) -> None:
         raise BuildError("Docker Engine is required. Follow the Docker setup instructions in README.md; the builder never runs sudo automatically.")
 
 
+def publish_build(bundle, output, archive_name, hashes, report_path, report, timer, event, workdir):
+    """Keep publication reversible until the success report has been saved."""
+    def finish(archive, checksum, digest):
+        report.update(archive=str(archive), checksum=str(checksum), sha256=digest,
+                      size_bytes=archive.stat().st_size)
+        timer.enter(None)
+        write_json(report_path, report)
+        event("complete", f"{report['status']}: {archive}")
+
+    archive, checksum, digest = package_bundle(bundle, output, archive_name, hashes=hashes,
+                                               progress=event, on_published=finish)
+    return BuildResult(report['status'], archive, checksum, digest, report['package_count'],
+                       report['size_bytes'], report_path, workdir)
+
+
+def save_failure(runner, report, report_path, work, exc):
+    """Saving diagnostics must not mask the failure or prevent cleanup."""
+    report.update(status="FAILED", error=redact(str(exc)) or type(exc).__name__)
+    for field in ('archive', 'checksum', 'sha256', 'size_bytes'):
+        report.pop(field, None)
+    if work:
+        for name in ("test-report.json", "validation.log", "scenarios"):
+            source = work / name
+            destination = report_path.with_name(report_path.name.removesuffix('report.json') + name)
+            try:
+                if not source.exists():
+                    continue
+                if source.is_dir():
+                    shutil.copytree(source, destination)
+                else:
+                    shutil.copyfile(source, destination)
+                report[name] = str(destination)
+            except OSError as copy_error:
+                runner.write(f"Could not save {name}: {copy_error}\n", cleanup=True)
+    try:
+        write_json(report_path, report)
+        return report_path
+    except OSError as report_error:
+        runner.write(f"Could not save failure report: {report_error}\n", cleanup=True)
+        return None
+
+
 def build(request: BuildRequest, progress: ProgressCallback | None = None,
           emit_log=None) -> BuildResult:
     packages = validate_packages(request.packages)
@@ -82,13 +124,16 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
     tooling_image = f"offline-apt-builder-tooling:{build_id}"
     tooling_id = None
     tooling_build_started = False
-    published_paths = []
     resolver_started = False
     resolver_finished = False
     report = {"schema_version": 1, "build_id": build_id, "status": "FAILED", "requested": packages,
               "created_utc": created.isoformat(), "tool_version": __version__, "log": str(log_path)}
 
+    timer = StageTimer(report)
+
     def event(stage: str, message: str) -> None:
+        # Compatibility and download are resolver notifications.
+        timer.enter('resolve' if stage in {'compatibility', 'download'} else stage)
         runner.write(f"[{stage}] {message}\n")
         if progress:
             progress(ProgressEvent(stage, message))
@@ -176,16 +221,13 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
         if not request.skip_test:
             manifest['validation_policy'] = 'ubuntu-desktop-providers-v1'
         event("index", "Independently verifying repository indexes, manifests, and hashes.")
-        verify_repository(bundle, manifest)
         write_json(bundle / "manifest.json", manifest)
         (bundle / "README-offline.txt").write_text(resources.joinpath("README-offline.txt").read_text().replace("@STATUS@", "PENDING").replace("@ARCHIVE@", archive_name))
         (bundle / "build-info.txt").write_text(f"Build: {build_id}\nTool: {__version__}\nUbuntu: 24.04 amd64\nBuilt UTC: {created.isoformat()}\nStatus: PENDING\n")
         write_json(bundle / "test-report.json", {"status": "PENDING"})
-        write_checksums(bundle)
-        # Freeze the installer and install payload before testing. Only reports,
-        # checksums, and descriptive status metadata are finalized afterward.
-        frozen = {p.relative_to(bundle).as_posix(): sha256(p) for p in bundle.rglob("*")
-                  if p.is_file() and (p.parent in {bundle / "repo", bundle / 'validation-references'} or p.name in {"install.sh", "install-targets.txt", "packages.txt", "architecture.txt", "with-recommends.txt", "validation-plan.json"})}
+        before = inventory(bundle)
+        verify_repository(bundle, manifest, hashes=before)
+        frozen = write_checksums(bundle, hashes=before)
         if request.skip_test:
             event("test", "UNTESTED: offline validation was explicitly skipped.")
             test_report = {"status": "UNTESTED", "reason": "--skip-test", "dependency_check": False}
@@ -194,6 +236,10 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
             validator_container = "offline-apt-test-" + build_id
             test_report = validate(runner, bundle, base_image, validator_container, manifest["selections"], work / "test-report.json",
                                    progress=lambda message: event('test', message))
+        event("inventory", "Rechecking the tested files and preparing the final inventory.")
+        current = inventory(bundle)
+        if current != frozen:
+            raise BuildError("Tested installation payload changed before packaging.")
         status = test_report["status"]
         report.update(status=status, test=test_report, package_count=len(manifest["packages"]))
         if 'compatibility' in manifest:
@@ -209,55 +255,36 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
         logs.mkdir()
         if (work / "validation.log").exists():
             shutil.copyfile(work / "validation.log", logs / "validation.log")
-        event("package", f"Packing {len(manifest['packages'])} packages as {status}.")
+        if (work / "scenarios").is_dir():
+            shutil.copytree(work / "scenarios", logs / "scenarios")
         shutil.copyfile(log_path, logs / "build.log")
-        for relative, expected_hash in frozen.items():
-            if sha256(bundle / relative) != expected_hash:
-                raise BuildError(f"Tested installation payload changed before packaging: {relative}")
-        verify_repository(bundle, manifest)
-        write_checksums(bundle)
-        required = sum(p.stat().st_size for p in bundle.rglob("*") if p.is_file()) + 64 * 1024**2
-        if shutil.disk_usage(output).free < required:
-            raise BuildError(f"Output filesystem needs approximately {required:,} free bytes to publish the archive safely.")
-        archive, checksum, digest = package_bundle(bundle, output, archive_name)
-        published_paths = [checksum, archive]
-        report.update(archive=str(archive), checksum=str(checksum), sha256=digest, size_bytes=archive.stat().st_size)
-        write_json(report_path, report)
-        event("complete", f"{status}: {archive}")
-        return BuildResult(status, archive, checksum, digest, len(manifest["packages"]), archive.stat().st_size,
-                           report_path, work if request.keep_workdir else None)
+        # Only descriptive files and logs are finalized after validation.
+        # Reuse the freshly checked payload, then verify the archive against it.
+        current = final_inventory(bundle, current, {"manifest.json", "test-report.json",
+                                                    "README-offline.txt", "build-info.txt"})
+        verify_repository(bundle, manifest, hashes=current)
+        current = write_checksums(bundle, hashes=current)
+        return publish_build(bundle, output, archive_name, current, report_path, report, timer, event,
+                             work if request.keep_workdir else None)
     except BaseException as exc:
-        for path in published_paths:
-            path.unlink(missing_ok=True)
-        report.update(status="FAILED", error=redact(str(exc)) or type(exc).__name__)
-        if work:
-            for name in ("test-report.json", "validation.log"):
-                if (work / name).exists():
-                    destination = output / (stem + "." + name)
-                    shutil.copyfile(work / name, destination)
-                    report[name] = str(destination)
-            if request.keep_workdir:
-                report["workdir"] = str(work)
-        try:
-            write_json(report_path, report)
-        except OSError as report_error:
-            runner.write(f"Could not save failure report: {report_error}\n")
+        timer.enter(None)
+        saved = save_failure(runner, report, report_path, work, exc)
         if isinstance(exc, KeyboardInterrupt):
             raise
-        raise BuildError(redact(str(exc)), report_path if report_path.exists() else None) from exc
+        raise BuildError(redact(str(exc)), saved) from exc
     finally:
         for container in containers:
             try:
-                runner.run(["docker", "rm", "--force", container], check=False)
+                runner.run(["docker", "rm", "--force", container], check=False, cleanup=True)
             except BuildError:
                 pass
         if work and tooling_id and resolver_started and not resolver_finished:
             try:
                 runner.run(["docker", "run", "--rm", "--pull", "never", "--network", "none",
                             "--volume", f"{work}:/work", "--entrypoint", "chown", tooling_id,
-                            "-R", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "/work"])
+                            "-R", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "/work"], cleanup=True)
             except BuildError as exc:
-                runner.write(f"Ownership cleanup failed for {work}: {exc}\n")
+                runner.write(f"Ownership cleanup failed for {work}: {exc}\n", cleanup=True)
         if work and not request.keep_workdir:
             try:
                 shutil.rmtree(work)
@@ -267,15 +294,15 @@ def build(request: BuildRequest, progress: ProgressCallback | None = None,
                     try:
                         runner.run(["docker", "run", "--rm", "--pull", "never", "--network", "none",
                                     "--volume", f"{work}:/work", "--entrypoint", "chown", tooling_id,
-                                    "-R", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "/work"])
+                                    "-R", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "/work"], cleanup=True)
                         shutil.rmtree(work)
                     except (BuildError, OSError) as exc:
-                        runner.write(f"Cleanup could not remove {work}: {exc}\n")
+                        runner.write(f"Cleanup could not remove {work}: {exc}\n", cleanup=True)
             except OSError as exc:
-                runner.write(f"Cleanup could not remove {work}: {exc}. Remove this build workspace after stopping its containers.\n")
+                runner.write(f"Cleanup could not remove {work}: {exc}. Remove this build workspace after stopping its containers.\n", cleanup=True)
         if tooling_build_started:
             try:
-                runner.run(["docker", "image", "rm", tooling_image], check=False)
+                runner.run(["docker", "image", "rm", tooling_image], check=False, cleanup=True)
             except BuildError:
                 pass
         runner.close()

@@ -40,35 +40,48 @@ def canonical_json(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
 
-def load_tools(bundle):
+def load_tools(bundle, hashes=None):
     for name, record in TOOLS.items():
         path = bundle / 'tooling' / name
-        if path.is_symlink() or digest(path) != record['sha256']:
+        if path.is_symlink() or (digest(path) if hashes is None else hashes.get('tooling/' + name)) != record['sha256']:
             raise ValueError('Bundled installer tooling checksum mismatch: ' + name)
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
 
 
-def verify_checksums(bundle):
+def payload_hashes(bundle):
+    actual = {}
+    # rglob can silently omit an unreadable directory. Every directory must
+    # be traversable before we can claim that checksums cover the payload.
+    pending = [bundle]
+    while pending:
+        for path in pending.pop().iterdir():
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                actual[path.relative_to(bundle).as_posix()] = digest(path)
+            else:
+                raise ValueError('Unsafe bundle entry')
+    return actual
+
+
+def verify_checksums(bundle, hashes=None):
+    if hashes is None:
+        hashes = payload_hashes(bundle)
     expected = {}
     for line in (bundle / 'SHA256SUMS').read_text().splitlines():
         match = re.fullmatch(r'([a-f0-9]{64})  \./(.+)', line)
         if not match or match[2] in expected:
             raise ValueError('Malformed or duplicate bundle checksum')
         expected[match[2]] = match[1]
-    actual = {}
-    for path in bundle.rglob('*'):
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            raise ValueError('Unsafe bundle entry')
-        if path.is_file() and path != bundle / 'SHA256SUMS':
-            actual[path.relative_to(bundle).as_posix()] = digest(path)
+    actual = {name: value for name, value in hashes.items() if value != 'directory' and name != 'SHA256SUMS'}
     if expected != actual:
         raise ValueError('Bundle checksum coverage or integrity check failed')
-    return digest(bundle / 'SHA256SUMS')
+    return hashes['SHA256SUMS']
 
 
-def wheels(bundle):
+def wheels(bundle, hashes=None):
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name, parse_wheel_filename
     from packaging.version import Version
@@ -97,7 +110,8 @@ def wheels(bundle):
             if Requirement(requirement).url:
                 raise ValueError('Remote dependency references are unsupported: ' + requirement)
         result.append({'name': name, 'version': str(version), 'filename': path.name,
-                       'sha256': digest(path), 'size_bytes': path.stat().st_size,
+                       'sha256': digest(path) if hashes is None else hashes['wheelhouse/' + path.name],
+                       'size_bytes': path.stat().st_size,
                        'tags': sorted(str(tag) for tag in tags),
                        'requires_python': info.get('Requires-Python', ''),
                        'requires_dist': dependencies})
@@ -110,16 +124,18 @@ def lock_text(packages):
     return ''.join(f"{p['name']}=={p['version']} --hash=sha256:{p['sha256']}\n" for p in packages)
 
 
-def verify_payload(bundle, require_validated=True):
-    verify_checksums(bundle)
-    load_tools(bundle)
+def verify_payload(bundle, require_validated=True, *, hashes=None):
+    if hashes is None:
+        hashes = payload_hashes(bundle)
+    verify_checksums(bundle, hashes)
+    load_tools(bundle, hashes)
     manifest = json.loads((bundle / 'manifest.json').read_text())
     if manifest.get('bundle_type') != 'pip' or manifest.get('schema_version') != 1:
         raise ValueError('Unsupported pip bundle schema')
     target = manifest['target']
     if target.get('os') != 'ubuntu' or target.get('release') != '24.04' or target.get('arch') != 'amd64' or target.get('python_version') not in ('3.11', '3.12', '3.13', '3.14'):
         raise ValueError('Unsupported pip bundle target')
-    packages = wheels(bundle)
+    packages = wheels(bundle, hashes)
     if packages != manifest['packages'] or (bundle / 'requirements.lock').read_text() != lock_text(packages):
         raise ValueError('Wheelhouse, manifest, and lock disagree')
     if (bundle / 'requirements.txt').read_text().splitlines() != manifest['requested']:
@@ -127,10 +143,15 @@ def verify_payload(bundle, require_validated=True):
     if require_validated:
         report = json.loads((bundle / 'test-report.json').read_text())
         expected = {p['name']: p['version'] for p in packages}
-        if (manifest.get('validation_status') != 'VALIDATED' or report.get('status') != 'VALIDATED'
-                or report.get('network_mode') != 'none' or report.get('exit_code') != 0
+        image = manifest.get('base_image')
+        if (not isinstance(image, dict)
+                or not all(isinstance(value, str) and value.strip() for value in
+                           (image.get('id'), manifest.get('runtime_image'), target.get('python_full_version')))
+                or manifest.get('validation_status') != 'VALIDATED' or report.get('status') != 'VALIDATED'
+                or report.get('network_mode') != 'none' or type(report.get('exit_code')) is not int
+                or report['exit_code'] != 0
                 or report.get('dependency_check') is not True or report.get('installed_versions') != expected
-                or report.get('base_image') != manifest.get('base_image', {}).get('id')
+                or report.get('base_image') != image['id']
                 or report.get('runtime_image') != manifest.get('runtime_image')
                 or report.get('python_full_version') != target.get('python_full_version')):
             raise ValueError('Pip validation evidence is incomplete or inconsistent')
@@ -292,6 +313,8 @@ def run_pip(python, bundle, args, capture=False):
 
 
 def install(bundle, target, token, upgrades, downgrades, validation=False):
+    if not isinstance(upgrades, bool) or not isinstance(downgrades, bool):
+        raise ValueError('Upgrade and downgrade approvals must be boolean values.')
     # Lock outside the environment so a preview never has to create its target.
     destination = Path(target['venv']).expanduser().absolute()
     lock_id = hashlib.sha256(str(destination.resolve()).encode()).hexdigest()
@@ -371,15 +394,20 @@ def main():
             resolve(bundle)
             return 0
         request = json.loads(args.request)
-        validation = args.operation == 'validate'
-        manifest = verify_payload(bundle, require_validated=not validation)
         target = request['target']
-        plan = target_state(bundle, target, manifest)
-        if args.operation == 'preview':
-            print('PIP_PLAN=' + canonical_json(plan), flush=True)
+        if args.operation == 'install':
+            # install() checks the staged payload and recomputes the reviewed
+            # transaction under the environment lock.
+            install(bundle, target, request['approval_token'],
+                    request.get('upgrades', False), request.get('downgrades', False))
         else:
-            install(bundle, target, plan['approval_token'] if validation else request['approval_token'],
-                    request.get('upgrades', False), request.get('downgrades', False), validation=validation)
+            validation = args.operation == 'validate'
+            manifest = verify_payload(bundle, require_validated=not validation)
+            plan = target_state(bundle, target, manifest)
+            if validation:
+                install(bundle, target, plan['approval_token'], False, False, validation=True)
+            else:
+                print('PIP_PLAN=' + canonical_json(plan), flush=True)
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         print('ERROR: ' + (str(exc) or 'Operation cancelled'), file=sys.stderr, flush=True)

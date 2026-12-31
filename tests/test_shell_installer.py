@@ -26,16 +26,101 @@ class ShellInstallerTests(unittest.TestCase):
         self.env = {**os.environ, 'PATH': str(self.bin) + ':' + os.environ['PATH']}
         self.command('apt-get', 'printf "APT fixture completed\\n"')
         self.command('apt-mark', 'exit 0')
-        self.command('dpkg-query', "printf 'installed\\t1'")
+        self.command('dpkg-query', "printf 'example\\tinstalled\\t1\\n'")
 
     def command(self, name, body):
+        if name == 'apt-cache':
+            body = 'echo example:\n' + body
         path = self.bin / name
         path.write_text('#!/bin/bash\n' + body + '\n')
         path.chmod(0o755)
 
     def run_preview(self):
         return subprocess.run(['bash', str(self.bundle / 'install.sh'), '--preview'],
-                              env=self.env, text=True, capture_output=True, timeout=30)
+                              cwd=self.root, env=self.env, text=True, capture_output=True, timeout=30)
+
+    def test_batch_policy_keeps_packages_architectures_and_versions_separate(self):
+        self.command('apt-get', r'''if [[ "$1" == --simulate ]]; then
+  printf 'Inst example (1 local [amd64])\nInst other:amd64 (1 local [amd64])\n'
+fi''')
+        self.command('dpkg-query', r"printf 'other:i386\tinstalled\t77\nother:amd64\tinstalled\t2\n'")
+        for priority in ('-1', '', '500'):
+            with self.subTest(priority=priority):
+                self.command('apt-cache', f"""echo '  1 500'
+echo 'other:i386:'
+echo '  1 500'
+echo 'other:'
+echo ' *** 2 100'
+echo '  1 {priority}'""")
+                result = self.run_preview()
+                if priority == '500':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('PLAN\tother:amd64\tdowngrade\t2\t1', result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('other:amd64=1', result.stderr)
+                    self.assertNotIn('APPROVAL\t', result.stdout)
+
+    def test_large_transaction_uses_bounded_policy_calls_and_one_status_snapshot(self):
+        self.command('apt-cache', r'''echo policy >> "$PWD/calls"
+shift
+for name in "$@"; do printf '%s:\n  1 500\n' "$name"; done''')
+        self.command('dpkg-query', 'echo status >> "$PWD/calls"')
+        self.command('apt-get', r'''if [[ "$1" == --simulate ]]; then
+  echo 'Inst example (1 local [amd64])'
+  for ((i=0; i<256; i++)); do printf 'Inst pkg%s (1 local [amd64])\n' "$i"; done
+fi''')
+        result = self.run_preview()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('PLAN\t'), 257)
+        self.assertCountEqual((self.root / 'calls').read_text().splitlines(), ['policy'] * 3 + ['status'])
+
+    def test_post_simulation_policy_cannot_reuse_preflight_priority(self):
+        self.command('apt-get', r'''if [[ "$1" == --simulate ]]; then
+    touch "$PWD/simulated"
+    echo 'Inst example (1 local [amd64])'
+fi''')
+        self.command('dpkg-query', 'exit 0')
+        for after, message in (('1 -1', 'pinning forbids'), ('2 500', 'Cannot determine target APT policy')):
+            with self.subTest(after=after):
+                (self.root / 'simulated').unlink(missing_ok=True)
+                self.command('apt-cache', f'''if [[ -f "$PWD/simulated" ]]; then
+    echo '  {after}'
+else
+    echo '  1 500'
+fi''')
+                result = self.run_preview()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('APPROVAL\t', result.stdout)
+
+    def test_target_state_change_during_initial_policy_query_blocks_approval(self):
+        self.command('apt-cache', 'touch "$PWD/queried"; echo " 1 500"')
+        self.command('apt-mark', 'if [[ -f "$PWD/queried" ]]; then echo other-package; fi')
+        result = self.run_preview()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Target state changed during preview', result.stderr)
+        self.assertNotIn('APPROVAL\t', result.stdout)
+
+    def test_policy_parses_phased_updates_and_preserves_pinning(self):
+        for priority in ('500', '-1'):
+            with self.subTest(priority=priority):
+                self.command('apt-cache', f"echo ' *** 1 {priority} (phased 40%)'")
+                result = self.run_preview()
+                if priority == '500':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('PLAN\texample\tkeep\t1\t1', result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('pinning forbids', result.stderr)
+                    self.assertNotIn('APPROVAL\t', result.stdout)
+
+    def test_status_query_error_does_not_turn_upgrades_into_installs(self):
+        self.command('apt-cache', "echo '  1 500'")
+        self.command('dpkg-query', 'exit 2')
+        result = self.run_preview()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('APPROVAL\t', result.stdout)
 
     def test_large_policy_output_is_drained_without_sigpipe(self):
         for row in ('     1 500', ' *** 1 500'):
@@ -81,7 +166,7 @@ printf '     1 -1\\n'
                                     ('installed', '1:0.1', 'downgrade'),
                                     ('unpacked', '2', 'downgrade'), ('half-configured', '0.9', 'upgrade')):
             with self.subTest(old=old, action=action):
-                self.command('dpkg-query', f"printf '{status}\\t{old}'")
+                self.command('dpkg-query', f"printf 'example\\t{status}\\t{old}\\n'" if status else 'exit 0')
                 simulation = '' if action == 'keep' else 'Inst example (1 local [amd64])\\nConf example (1 local [amd64])\\n'
                 self.command('apt-get', f'''if [[ "$1" == --simulate ]]; then printf '{simulation}'; fi''')
                 result = self.run_preview()
@@ -91,7 +176,7 @@ printf '     1 -1\\n'
 
     def test_configuration_only_transaction_is_not_reported_as_already_installed(self):
         self.command('apt-cache', "printf ' *** 1 500\\n'")
-        self.command('dpkg-query', "printf '1'")
+        self.command('dpkg-query', "printf 'example\\tunpacked\\t1\\n'")
         self.command('apt-get', '''if [[ "$1" == --simulate ]]; then printf 'Conf example (1 local [amd64])\\n'; fi''')
         result = self.run_preview()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -122,7 +207,7 @@ printf '     1 -1\\n'
 
     def test_missing_target_action_is_not_mistaken_for_no_changes(self):
         self.command('apt-cache', "printf '     1 500\\n'")
-        self.command('dpkg-query', 'exit 1')
+        self.command('dpkg-query', 'exit 0')
         result = self.run_preview()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('APT did not plan installation', result.stderr)

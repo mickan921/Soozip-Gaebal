@@ -79,7 +79,14 @@ class EvidenceTests(unittest.TestCase):
 
     def test_valid_matrix_and_legacy_coverage(self):
         self.assertIn('2 offline installation tests', verify_evidence(self.bundle, self.manifest, self.report))
-        self.assertIn('Legacy', verify_evidence(self.bundle, {}, {}))
+        with tempfile.TemporaryDirectory() as legacy:
+            self.assertIn('Legacy', verify_evidence(Path(legacy), {}, {}))
+
+    def test_missing_policy_cannot_disguise_a_matrix_as_legacy(self):
+        with self.assertRaisesRegex(BuildError, 'policy'):
+            verify_evidence(self.bundle, {}, {})
+        with tempfile.TemporaryDirectory() as empty, self.assertRaisesRegex(BuildError, 'policy'):
+            verify_evidence(Path(empty), {}, {'scenarios': [{'status': 'FAILED'}]})
 
     def test_missing_failed_networked_or_incomplete_evidence_fails_closed(self):
         changes = [('status', 'FAILED'), ('exit_code', 17), ('network_mode', 'bridge'),
@@ -92,6 +99,21 @@ class EvidenceTests(unittest.TestCase):
         self.report['scenarios'].pop()
         with self.assertRaises(BuildError):
             verify_evidence(self.bundle, self.manifest, self.report)
+
+    def test_malformed_results_cannot_pass_as_zero_exit_codes(self):
+        for invalid in (None, [None] * len(self.scenarios), [{**r, 'exit_code': False} for r in self.report['scenarios']]):
+            with self.subTest(scenarios=invalid), self.assertRaises(BuildError):
+                verify_evidence(self.bundle, self.manifest, {**self.report, 'scenarios': invalid})
+
+    def test_reference_image_must_match_the_build_except_for_older_core(self):
+        self.report['base_image'] = 'sha256:fixture'
+        self.report['scenarios'][1]['reference_image'] = 'sha256:older'
+        verify_evidence(self.bundle, self.manifest, self.report)
+        for index, image in ((0, 'sha256:other'), (1, True), (1, '  '), (2, 'sha256:other')):
+            bad = copy.deepcopy(self.report)
+            bad['scenarios'][index]['reference_image'] = image
+            with self.subTest(index=index, image=image), self.assertRaises(BuildError):
+                verify_evidence(self.bundle, self.manifest, bad)
 
     def test_missing_duplicate_or_corrupt_reference_is_rejected(self):
         plan = {'policy': POLICY, 'scenarios': self.scenarios[:-1]}
@@ -117,6 +139,53 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(type(failure)):
                 validate(FakeRunner(), self.bundle, 'sha256:test', 'test', [], report_path)
             self.assertIn(['docker', 'rm', '--force', 'test-0'], calls)
+            self.assertEqual(json.loads(report_path.read_text())['status'], 'FAILED')
+
+    def test_scenario_requires_complete_markers_and_consistent_versions(self):
+        def run(args, **kwargs):
+            if '{{.HostConfig.NetworkMode}}' in args:
+                return 'none'
+            if '{{.State.ExitCode}}' in args:
+                return '0'
+            return output if args[1] == 'start' else ''
+
+        versions = 'INSTALLED\texample\t1\n'
+        for output in (MARKERS.replace('SCENARIO_OK', 'SCENARIO_OK_MISSING') + versions,
+                       MARKERS.replace('PREVIEW_UNCHANGED', 'PREVIEW_UNCHANGED_MISSING') + versions,
+                       MARKERS + 'INSTALLED\texample\t2\n' + versions):
+            with (self.subTest(output=output),
+                  patch('offline_apt_builder.validator.prepare_core', return_value='sha256:old'),
+                  self.assertRaises(BuildError)):
+                validate(SimpleNamespace(run=run), self.bundle, 'sha256:test', 'test',
+                         self.manifest['selections'], self.bundle / 'test-report.json')
+
+    def test_failed_report_write_preserves_cancellation(self):
+        def run(args, **kwargs):
+            if args[1] == 'create':
+                raise KeyboardInterrupt()
+            return ''
+        with (patch('offline_apt_builder.validator.write_json', side_effect=OSError('No space left')),
+              self.assertRaises(KeyboardInterrupt)):
+            validate(SimpleNamespace(run=run), self.bundle, 'sha256:test', 'test', [], self.bundle / 'report.json')
+
+    def test_failed_aggregate_log_preserves_cancellation_but_blocks_success(self):
+        (self.bundle / 'validation.log').mkdir()
+        report_path = self.bundle / 'test-report.json'
+
+        def run(args, **kwargs):
+            if args[1] == 'start' and cancel:
+                raise KeyboardInterrupt
+            if '{{.HostConfig.NetworkMode}}' in args:
+                return 'none'
+            if '{{.State.ExitCode}}' in args:
+                return '0'
+            return MARKERS
+
+        for cancel in (True, False):
+            with (self.subTest(cancel=cancel),
+                  patch('offline_apt_builder.validator.prepare_core', return_value='sha256:old'),
+                  self.assertRaises(KeyboardInterrupt if cancel else OSError)):
+                validate(SimpleNamespace(run=run), self.bundle, 'sha256:test', 'test', [], report_path)
             self.assertEqual(json.loads(report_path.read_text())['status'], 'FAILED')
 
     def test_unavailable_reference_cannot_be_skipped(self):

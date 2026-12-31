@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from importlib.resources import files
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from offline_apt_builder.archive import extract_archive, inventory, parse_listing, verify_sidecar, run7
 from offline_apt_builder.install import install, preview, verify_bundle, trusted_installer
 from offline_apt_builder.models import BuildError, InstallPlan, PackageAction
-from offline_apt_builder.packaging import package_bundle, verify_roundtrip
+from offline_apt_builder.packaging import package_bundle, publish_file, verify_roundtrip
 from offline_apt_builder.repository import write_checksums, write_json
 from test_core import repository_fixture
 
@@ -31,6 +32,66 @@ def valid_bundle(root):
 
 
 class TransportTests(unittest.TestCase):
+    def test_unreadable_subtree_cannot_hide_unlisted_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / 'offline-apt'
+            valid_bundle(bundle)
+            hidden = bundle / 'hidden'
+            hidden.mkdir()
+            (hidden / 'unlisted').write_text('not in the verified inventory')
+            scandir = os.scandir
+
+            def deny_hidden(path):
+                if Path(path) == hidden:
+                    raise PermissionError(13, 'Permission denied', str(path))
+                return scandir(path)
+
+            # Simulate EACCES even when the test runs as root.
+            with patch('os.scandir', side_effect=deny_hidden):
+                with self.assertRaisesRegex(BuildError, 'Permission denied'):
+                    verify_bundle(bundle)
+                with self.assertRaisesRegex(BuildError, 'Permission denied'):
+                    package_bundle(bundle, Path(tmp), 'hidden.7z')
+
+    def test_interrupt_after_either_rename_rolls_back_both_files(self):
+        for suffix in ('.7z', '.sha256'):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / 'offline-apt'
+                valid_bundle(bundle)
+
+                def interrupt(source, destination):
+                    publish_file(source, destination)
+                    if destination.suffix == suffix:
+                        raise KeyboardInterrupt
+
+                with (patch('offline_apt_builder.packaging.publish_file', side_effect=interrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    package_bundle(bundle, root, 'cancelled.7z')
+                self.assertEqual(list(root.iterdir()), [bundle])
+
+    def test_report_failure_rolls_back_only_the_original_output_files(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / 'offline-apt'
+                valid_bundle(bundle)
+
+                def fail_report(archive, sidecar, digest):
+                    self.assertEqual(sidecar.read_text(), f'{digest}  {archive.name}\n')
+                    if replace:
+                        archive.unlink()
+                        archive.write_text('other output')
+                    raise OSError('failed to write report')
+
+                with self.assertRaisesRegex(OSError, 'failed to write report'):
+                    package_bundle(bundle, root, 'report.7z', on_published=fail_report)
+                self.assertFalse((root / 'report.7z.sha256').exists())
+                if replace:
+                    self.assertEqual((root / 'report.7z').read_text(), 'other output')
+                else:
+                    self.assertEqual(list(root.iterdir()), [bundle])
+
     def test_pack_roundtrips_with_less_scratch_than_the_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -40,7 +101,8 @@ class TransportTests(unittest.TestCase):
             for i in range(6):
                 (bundle / f"package {i}.deb").write_bytes(bytes([i]) * 2048)
             with patch("offline_apt_builder.packaging.VERIFY_BATCH_BYTES", 4096), patch(
-                    "offline_apt_builder.packaging.shutil.disk_usage", return_value=SimpleNamespace(free=4096)):
+                    "offline_apt_builder.packaging.shutil.disk_usage",
+                    side_effect=lambda path: SimpleNamespace(free=1024**3 if path == root else 4096)):
                 archive, _, _ = package_bundle(bundle, root, "bounded.7z")
             changed = inventory(bundle)
             changed["package 0.deb"] = changed["package 1.deb"]

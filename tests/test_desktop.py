@@ -1,5 +1,6 @@
 """Native UI state tests with real Qt event delivery; no package mutations."""
 import os
+from pathlib import Path
 import sys
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
@@ -143,6 +144,36 @@ sys.stderr.write('last diagnostic')
         self.assertTrue(any('last diagnostic' in e.get('message', '') for e in events))
         self.assertTrue(any(e.get('message') == '[]' for e in events))
 
+    def test_worker_handles_fragmented_utf8_and_multiple_records_per_read(self):
+        worker = Worker()
+        events = []
+        worker.message.connect(events.append)
+        chunks = [b'{"type":"log","message":"', b'x'*65536, b'\xe2', b'\x9c\x93"}\n\n{"type":"result",',
+                  b'"status":"READY"}\n']
+        with patch.object(worker, 'readAllStandardOutput', side_effect=chunks):
+            for _ in chunks:
+                worker.consume()
+        self.assertEqual(events, [{'type': 'log', 'message': 'x'*65536 + '✓'},
+                                  {'type': 'result', 'status': 'READY'}])
+        self.assertFalse(worker.buffer)
+
+    def test_cancel_after_extraction_releases_workspace_and_disables_retry_install(self):
+        window = GaebalWindow()
+        with patch.object(window.worker, 'launch'):
+            window.load_bundle('/input.7z')
+        workspace = Path(window.workspace.name)
+        bundle = workspace / 'offline-apt'
+        bundle.mkdir()
+        window.worker.message.emit({'type': 'bundle', 'bundle': str(bundle), 'manifest': {'requested': ['git']}})
+        window.worker.message.emit({'type': 'error', 'message': 'Operation cancelled.'})
+        window.worker.completed.emit(130)
+        self.assertIsNone(window.bundle)
+        self.assertIsNone(window.workspace)
+        self.assertFalse(workspace.exists())
+        self.assertFalse(window.install_button.isEnabled())
+        self.assertIn('cancelled', window.status.text())
+        window.close()
+
     def test_worker_failed_start_completes_once(self):
         worker = Worker()
         codes = []
@@ -183,7 +214,11 @@ os.kill(os.getpid(), signal.SIGKILL)
         window = GaebalWindow()
         with patch.object(window.worker, 'launch'):
             window.start('preview', {})
+        window.worker.message.emit({'type': 'plan', 'approval_token': 'a'*64, 'blockers': [], 'actions': [
+            {'name': 'example', 'action': 'upgrade', 'old_version': '1', 'new_version': '2'}]})
         window.worker.message.emit({'type': 'plan', 'actions': [{}]})
+        self.assertIsNone(window.plan)
+        self.assertEqual(window.table.rowCount(), 0)
         window.worker.message.emit({'type': 'result', 'status': 'READY'})
         window.worker.completed.emit(0)
         self.assertIsNone(window.plan)

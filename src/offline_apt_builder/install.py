@@ -13,9 +13,13 @@ from .archive import inventory
 from .models import BuildError, InstallPlan, PackageAction
 from .repository import sha256, verify_repository
 
-# Exact shipped installer from APT releases 0.4.2 through 0.5.1. A known legacy
+# Exact shipped installers from APT releases 0.4.2 through 0.5.5. A known legacy
 # payload remains immutable and verified; Gaebal executes its own current engine.
-LEGACY_INSTALLER_SHA256 = frozenset({'fb48d821af67ecb277e8598a1929f8545d5c0e4aa2509d68cc0533aff7c03f94'})
+LEGACY_INSTALLER_SHA256 = frozenset({
+    'fb48d821af67ecb277e8598a1929f8545d5c0e4aa2509d68cc0533aff7c03f94',
+    '7b718f83c5bf4d72b311d2d07002fac722d049fd9eecb2de78cc13980c0e6b28',
+    '0f3b4d48ced630d6a5b6ed7763052840e5c11bd458642561e05b3a8832e7fae1',
+})
 
 
 def trusted_installer(bundle: Path) -> Path:
@@ -34,7 +38,7 @@ def verify_bundle(bundle: Path) -> dict:
             raise BuildError('Unsupported bundle type.')
         if metadata.get('bundle_type') == 'pip':
             from .pip_install import verify_pip_bundle
-            return verify_pip_bundle(bundle)
+            return verify_pip_bundle(bundle, hashes=actual)
     sums = bundle / 'SHA256SUMS'
     if not sums.is_file():
         raise BuildError('Missing bundle checksums.')
@@ -58,17 +62,20 @@ def verify_bundle(bundle: Path) -> dict:
     if manifest.get('validation_status') != 'VALIDATED' or report.get('status') != 'VALIDATED':
         raise BuildError('This client requires a VALIDATED bundle. Rebuild with offline testing enabled.')
     expected_versions = {s['name']: s['version'] for s in manifest['selections']}
-    if (report.get('network_mode') != 'none' or report.get('exit_code') != 0
+    image = manifest.get('base_image')
+    if (not isinstance(image, dict) or not isinstance(image.get('id'), str) or not image['id'].strip()
+            or report.get('network_mode') != 'none' or type(report.get('exit_code')) is not int
+            or report['exit_code'] != 0
             or report.get('dependency_check') is not True
             or report.get('installed_versions') != expected_versions
-            or report.get('base_image') != manifest.get('base_image', {}).get('id')):
+            or report.get('base_image') != image['id']):
         raise BuildError('Bundle validation evidence is incomplete or inconsistent.')
     if (bundle / 'architecture.txt').read_text().strip() != 'amd64':
         raise BuildError('Only amd64 bundles are supported.')
     trusted_installer(bundle)
-    verify_repository(bundle, manifest)
+    verify_repository(bundle, manifest, hashes=actual)
     from .validator import verify_evidence
-    verify_evidence(bundle, manifest, report)
+    verify_evidence(bundle, manifest, report, hashes=payload)
     return manifest
 
 
@@ -157,6 +164,10 @@ def run_installer(bundle: Path, arguments: list[str], emit) -> str:
 
 def preview(bundle: Path, emit) -> InstallPlan:
     verify_bundle(bundle)
+    return _preview_verified(bundle, emit)
+
+
+def _preview_verified(bundle: Path, emit) -> InstallPlan:
     output = run_installer(bundle, ['--preview'], emit)
     actions = []
     names = set()
@@ -185,11 +196,17 @@ def preview(bundle: Path, emit) -> InstallPlan:
 
 
 def install(bundle: Path, token: str, upgrades: bool, downgrades: bool, emit) -> None:
+    if not isinstance(upgrades, bool) or not isinstance(downgrades, bool):
+        raise BuildError('Upgrade and downgrade approvals must be boolean values.')
+    verify_bundle(bundle)
+    _install_verified(bundle, token, upgrades, downgrades, emit)
+
+
+def _install_verified(bundle: Path, token: str, upgrades: bool, downgrades: bool, emit) -> None:
     if os.geteuid() != 0:
         raise BuildError('Administrator authentication is required.')
     if not re.fullmatch('[a-f0-9]{64}', token):
         raise BuildError('Invalid approval token.')
-    verify_bundle(bundle)
     required = sum(p.stat().st_size for p in bundle.rglob('*') if p.is_file()) + 64 * 1024**2
     if shutil.disk_usage('/var/tmp').free < required:
         raise BuildError(f'Installation staging requires {required:,} free bytes in /var/tmp.')

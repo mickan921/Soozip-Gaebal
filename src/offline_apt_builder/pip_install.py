@@ -1,5 +1,6 @@
 """Trusted client boundary around the standalone pip installer."""
 from dataclasses import asdict
+import hashlib
 from importlib.resources import files
 import json
 import os
@@ -35,13 +36,22 @@ def discover_interpreters(version):
     return result
 
 
-def verify_pip_bundle(bundle):
-    inventory(bundle)
+# The embedded copy is verified but never executed by Gaebal.
+LEGACY_PIP_SHA256 = frozenset({
+    'a5ffe60e957409da75eaaa238fcc82510f088102df365b484fd1c5bdfad707fa',
+    '0279c859f606cc97fb082bdf36de114d58df1c894d2ae3bdb6852e3a1af9fb0f',
+})
+
+
+def verify_pip_bundle(bundle, *, hashes=None):
+    if hashes is None:
+        hashes = inventory(bundle)
     trusted = files('offline_apt_builder').joinpath('resources/pip_engine.py').read_bytes()
-    if (bundle / 'install-pip.py').read_bytes() != trusted:
+    embedded = (bundle / 'install-pip.py').read_bytes()
+    if embedded != trusted and hashlib.sha256(embedded).hexdigest() not in LEGACY_PIP_SHA256:
         raise BuildError('Pip installer version does not match this client; transfer the matching Gaebal client.')
     try:
-        manifest = pip_engine.verify_payload(bundle)
+        manifest = pip_engine.verify_payload(bundle, hashes=hashes)
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', manifest.get('build_id', '')):
             raise ValueError('Invalid pip bundle build identifier')
         return manifest
@@ -55,7 +65,10 @@ def interpreter(target):
 
 
 def run_helper(bundle, target, operation, emit, **request):
-    args = [interpreter(target), '-I', '-B', str(bundle / 'install-pip.py'), operation,
+    # As for APT, always execute the trusted client copy after checking the
+    # embedded engine. This also uses the faster verifier for legacy bundles.
+    helper = files('offline_apt_builder').joinpath('resources/pip_engine.py')
+    args = [interpreter(target), '-I', '-B', str(helper), operation,
             '--bundle', str(bundle), '--request', json.dumps({'target': asdict(target), **request}, default=str)]
     env = pip_engine.clean_env()
     output = []
@@ -94,6 +107,10 @@ def run_helper(bundle, target, operation, emit, **request):
 
 def preview_pip(bundle: Path, target: PipInstallTarget, emit) -> InstallPlan:
     verify_pip_bundle(bundle)
+    return _preview_pip_verified(bundle, target, emit)
+
+
+def _preview_pip_verified(bundle, target, emit):
     output = run_helper(bundle, target, 'preview', emit)
     records = [json.loads(line.removeprefix('PIP_PLAN=')) for line in output.splitlines() if line.startswith('PIP_PLAN=')]
     if len(records) != 1:
@@ -103,9 +120,13 @@ def preview_pip(bundle: Path, target: PipInstallTarget, emit) -> InstallPlan:
 
 
 def install_pip(bundle: Path, target: PipInstallTarget, token, upgrades, downgrades, emit):
+    verify_pip_bundle(bundle)
+    _install_pip_verified(bundle, target, token, upgrades, downgrades, emit)
+
+
+def _install_pip_verified(bundle, target, token, upgrades, downgrades, emit):
     if os.geteuid() == 0:
         raise BuildError('Install pip packages as your normal user, without sudo.')
-    verify_pip_bundle(bundle)
     required = sum(p.stat().st_size for p in bundle.rglob('*') if p.is_file()) + 64 * 1024**2
     if shutil.disk_usage(tempfile.gettempdir()).free < required:
         raise BuildError(f'Pip staging requires {required:,} free bytes')

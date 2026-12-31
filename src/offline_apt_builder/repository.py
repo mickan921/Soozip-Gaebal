@@ -4,7 +4,9 @@ import gzip
 import hashlib
 import json
 import lzma
+import os
 import re
+import stat
 from pathlib import Path
 
 from .models import BuildError
@@ -13,6 +15,42 @@ from .models import BuildError
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def tree(root: Path) -> dict[str, tuple[bool, int]]:
+    """Check names and file types without reading payload bytes."""
+    def scan_error(exc):
+        # A partial directory listing cannot establish checksum coverage.
+        raise BuildError(f'Cannot read bundle directory: {exc}') from exc
+
+    result = {}
+    for folder, directories, files in os.walk(root, onerror=scan_error):
+        parent = Path(folder)
+        for name in directories + files:
+            path = parent / name
+            info = path.lstat()
+            mode = info.st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise BuildError(f'Unsafe bundle entry: {path.name}')
+            relative = path.relative_to(root).as_posix()
+            if not re.fullmatch(r'[A-Za-z0-9_+.,@%:= /#~-]+', relative):
+                raise BuildError(f'Unsupported bundle filename: {relative!r}')
+            result[relative] = (stat.S_ISDIR(mode), info.st_size if stat.S_ISREG(mode) else 0)
+    return dict(sorted(result.items()))
+
+
+def inventory(root: Path) -> dict[str, str]:
+    return {name: 'directory' if directory else sha256(root / name)
+            for name, (directory, _) in tree(root).items()}
+
+
+def final_inventory(bundle: Path, checked: dict[str, str], updated: set[str]) -> dict[str, str]:
+    """Refresh only builder-owned metadata after the post-validation scan."""
+    result = checked.copy()
+    for name, (directory, _) in tree(bundle).items():
+        if name in updated or name == 'logs' or name.startswith('logs/'):
+            result[name] = 'directory' if directory else sha256(bundle / name)
+    return result
 
 
 def write_json(path: Path, data: object) -> None:
@@ -41,7 +79,15 @@ def parse_index(content: str) -> list[dict[str, str]]:
     return entries
 
 
-def verify_repository(bundle: Path, manifest: dict) -> None:
+def verify_repository(bundle: Path, manifest: dict, *, hashes: dict[str, str] | None = None) -> None:
+    def digest(path):
+        if hashes is None:
+            return sha256(path)
+        key = path.relative_to(bundle).as_posix()
+        if key not in hashes or hashes[key] == 'directory':
+            raise BuildError(f'File missing from verified inventory: {key}')
+        return hashes[key]
+
     repo = bundle / "repo"
     packages = manifest.get("packages", [])
     if not packages:
@@ -59,7 +105,7 @@ def verify_repository(bundle: Path, manifest: dict) -> None:
         if package["architecture"] not in {"amd64", "all"}:
             raise BuildError(f"Unsupported package architecture: {filename}")
         path = repo / filename
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != package["size_bytes"] or sha256(path) != package["sha256"]:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != package["size_bytes"] or digest(path) != package["sha256"]:
             raise BuildError(f"Package missing or checksum/size mismatch: {filename}")
         records[filename] = package
     if {p.name for p in repo.glob("*.deb")} != set(records):
@@ -110,18 +156,18 @@ def verify_repository(bundle: Path, manifest: dict) -> None:
         raise BuildError("Installer targets disagree with the resolution manifest.")
     for metadata in manifest.get("repositories", {}).get("release_metadata", []):
         name = metadata["filename"]
-        if Path(name).name != name or sha256(bundle / "repository-metadata" / name) != metadata["sha256"]:
+        if Path(name).name != name or digest(bundle / "repository-metadata" / name) != metadata["sha256"]:
             raise BuildError("Repository release metadata differs from the manifest.")
 
 
-def write_checksums(bundle: Path) -> None:
-    lines = []
-    for path in sorted(bundle.rglob("*")):
-        if path.is_symlink():
-            raise BuildError(f"Unexpected symlink in bundle: {path}")
-        if path.is_file() and path.name != "SHA256SUMS":
-            relative = path.relative_to(bundle).as_posix()
-            if "\n" in relative or "\\" in relative:
-                raise BuildError("Unsupported checksum filename.")
-            lines.append(f"{sha256(path)}  ./{relative}\n")
-    (bundle / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+def write_checksums(bundle: Path, *, hashes: dict[str, str] | None = None) -> dict[str, str]:
+    """Return the same phase's inventory, including the newly written sums."""
+    current = inventory(bundle) if hashes is None else hashes.copy()
+    lines = [f"{digest}  ./{name}\n" for name, digest in sorted(current.items())
+             if digest != "directory" and name != "SHA256SUMS"]
+    sums = bundle / "SHA256SUMS"
+    if sums.is_symlink():
+        raise BuildError("Unexpected symlink in bundle checksums.")
+    sums.write_text("".join(lines), encoding="utf-8")
+    current["SHA256SUMS"] = sha256(sums)
+    return current

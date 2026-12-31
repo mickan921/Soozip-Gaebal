@@ -10,14 +10,13 @@ import urllib.request
 import uuid
 
 from . import __version__
-from .archive import inventory, sevenzip
-from .build import check_host, MIN_FREE_BYTES
+from .archive import sevenzip
+from .build import MIN_FREE_BYTES, check_host, publish_build, save_failure
 from .models import BuildError, BuildResult, PipBuildRequest, ProgressEvent
-from .packaging import package_bundle
 from .pip_inputs import PYTHON_VERSIONS, read_requirements
-from .repository import sha256, write_checksums, write_json
+from .repository import final_inventory, inventory, sha256, tree, write_checksums, write_json
 from .resources.pip_engine import TOOLS, verify_payload
-from .runner import Runner, redact
+from .runner import Runner, StageTimer, redact
 
 
 def download(url, destination, expected):
@@ -36,8 +35,8 @@ def prepare_bundle_permissions(bundle: Path) -> None:
     """
     if bundle.is_symlink() or not bundle.is_dir():
         raise BuildError('Expected a real pip bundle directory')
-    inventory(bundle)
-    for path in [bundle, *bundle.rglob('*')]:
+    entries = tree(bundle)
+    for path in [bundle, *(bundle / name for name in entries)]:
         path.chmod(0o755 if path.is_dir() else 0o644, follow_symlinks=False)
 
 
@@ -58,20 +57,24 @@ def build_pip(request: PipBuildRequest, progress=None, emit_log=None) -> BuildRe
     runner = Runner(output / (stem + '.build.log'), emit_log)
     report = {'schema_version': 1, 'bundle_type': 'pip', 'build_id': build_id, 'status': 'FAILED',
               'requested': requirements, 'created_utc': created.isoformat(), 'tool_version': __version__}
-    work = Path(tempfile.mkdtemp(prefix='offline-pip-'))
+    work = None
     image_tag = 'offline-pip-runtime:' + build_id
-    containers, published = [], []
+    containers = []
     image_started = False
 
+    timer = StageTimer(report)
+
     def event(stage, message):
+        timer.enter(stage)
         runner.write(f'[{stage}] {message}\n')
         if progress:
             progress(ProgressEvent(stage, message))
 
     try:
+        event('preflight', 'Checking Docker and preparing pinned Python tooling.')
+        work = Path(tempfile.mkdtemp(prefix='offline-pip-'))
         if request.keep_workdir:
             report['workdir'] = str(work)
-        event('preflight', 'Checking Docker and preparing pinned Python tooling.')
         if runner.run(['docker', 'info', '--format', '{{.OSType}}'], capture=True).strip() != 'linux':
             raise BuildError('A local Linux Docker Engine is required; verify docker info works without sudo.')
         resources = files('offline_apt_builder').joinpath('resources')
@@ -117,10 +120,10 @@ def build_pip(request: PipBuildRequest, progress=None, emit_log=None) -> BuildRe
                         runtime_image=image_id, runtime=runtime, validation_status='PENDING')
         write_json(bundle / 'manifest.json', manifest)
         write_json(bundle / 'test-report.json', {'status': 'PENDING'})
-        write_checksums(bundle)
+        event('index', 'Checking wheels, metadata and the dependency lock.')
+        frozen = write_checksums(bundle)
         prepare_bundle_permissions(bundle)
-        verify_payload(bundle, require_validated=False)
-        frozen = inventory(bundle)
+        verify_payload(bundle, require_validated=False, hashes=frozen)
         event('test', 'Installing the locked wheels in a fresh virtualenv with network=none.')
         validator = 'offline-pip-test-' + build_id
         containers.append(validator)
@@ -142,7 +145,9 @@ def build_pip(request: PipBuildRequest, progress=None, emit_log=None) -> BuildRe
         write_json(work / 'test-report.json', test)
         if code or installed != [expected]:
             raise BuildError('Offline pip validation failed. Review the saved validation log.')
-        if inventory(bundle) != frozen:
+        event('inventory', 'Rechecking the validated files and preparing the final inventory.')
+        current = inventory(bundle)
+        if current != frozen:
             raise BuildError('Tested payload changed during validation')
         test.update(status='VALIDATED', dependency_check=True)
         manifest['validation_status'] = 'VALIDATED'
@@ -151,49 +156,34 @@ def build_pip(request: PipBuildRequest, progress=None, emit_log=None) -> BuildRe
         (bundle / 'logs').mkdir()
         shutil.copyfile(work / 'validation.log', bundle / 'logs/validation.log')
         shutil.copyfile(runner.log_path, bundle / 'logs/build.log')
-        write_checksums(bundle)
+        current = final_inventory(bundle, current, {'manifest.json', 'test-report.json'})
+        current = write_checksums(bundle, hashes=current)
         prepare_bundle_permissions(bundle)
-        verify_payload(bundle)
-        event('package', f"Packing {len(expected)} validated Python packages.")
-        needed = sum(p.stat().st_size for p in bundle.rglob('*') if p.is_file()) + 64 * 1024**2
-        if shutil.disk_usage(output).free < needed:
-            raise BuildError(f'Publishing requires approximately {needed:,} free bytes')
-        archive, checksum, digest = package_bundle(bundle, output, stem + '.7z')
-        published = [archive, checksum]
-        report.update(status='VALIDATED', test=test, archive=str(archive), checksum=str(checksum),
-                      sha256=digest, package_count=len(expected), size_bytes=archive.stat().st_size,
+        verify_payload(bundle, hashes=current)
+        report.update(status='VALIDATED', test=test, package_count=len(expected),
                       runtime=runtime, base_image=manifest['base_image'], runtime_image=image_id)
-        write_json(report_path, report)
-        event('complete', f'VALIDATED: {archive}')
-        return BuildResult('VALIDATED', archive, checksum, digest, len(expected), archive.stat().st_size,
-                           report_path, work if request.keep_workdir else None)
+        return publish_build(bundle, output, stem + '.7z', current, report_path, report, timer, event,
+                             work if request.keep_workdir else None)
     except BaseException as exc:
-        for path in published:
-            path.unlink(missing_ok=True)
-        report.update(status='FAILED', error=redact(str(exc)) or type(exc).__name__)
-        for name in ('validation.log', 'test-report.json'):
-            if (work / name).exists():
-                destination = output / (stem + '.' + name)
-                shutil.copyfile(work / name, destination)
-                report[name] = str(destination)
-        write_json(report_path, report)
+        timer.enter(None)
+        saved = save_failure(runner, report, report_path, work, exc)
         if isinstance(exc, KeyboardInterrupt):
             raise
-        raise BuildError(redact(str(exc)), report_path) from exc
+        raise BuildError(redact(str(exc)), saved) from exc
     finally:
         for container in containers:
             try:
-                runner.run(['docker', 'rm', '--force', container], check=False)
+                runner.run(['docker', 'rm', '--force', container], check=False, cleanup=True)
             except BuildError as exc:
-                runner.write(str(exc) + '\n')
+                runner.write(str(exc) + '\n', cleanup=True)
         if image_started:
             try:
-                runner.run(['docker', 'image', 'rm', image_tag], check=False)
+                runner.run(['docker', 'image', 'rm', image_tag], check=False, cleanup=True)
             except BuildError as exc:
-                runner.write(str(exc) + '\n')
-        if not request.keep_workdir:
+                runner.write(str(exc) + '\n', cleanup=True)
+        if work and not request.keep_workdir:
             try:
                 shutil.rmtree(work)
             except OSError as exc:
-                runner.write(f'Workspace cleanup failed: {work}: {exc}\n')
+                runner.write(f'Workspace cleanup failed: {work}: {exc}\n', cleanup=True)
         runner.close()

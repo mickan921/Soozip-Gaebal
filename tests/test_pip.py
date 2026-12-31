@@ -99,6 +99,18 @@ class PipPayloadTests(unittest.TestCase):
         self.bundle = self.root / 'offline-pip'
         self.manifest = fixture(self.bundle)
 
+    def test_wheels_are_hashed_once_per_verification_phase(self):
+        from offline_apt_builder import repository
+        from offline_apt_builder.install import verify_bundle
+
+        with (patch.object(engine, 'load_tools'), patch.object(engine, 'digest', wraps=engine.digest) as standalone,
+              patch.object(repository, 'sha256', wraps=repository.sha256) as client):
+            self.assertEqual(verify_bundle(self.bundle), self.manifest)
+            standalone.assert_not_called()
+            self.assertEqual(sum(c.args[0].suffix == '.whl' for c in client.call_args_list), 2)
+            self.assertEqual(engine.verify_payload(self.bundle), self.manifest)
+            self.assertEqual(sum(c.args[0].suffix == '.whl' for c in standalone.call_args_list), 2)
+
     def test_integrity_schema_evidence_installer_and_roundtrip(self):
         with patch.object(engine, 'load_tools'):
             self.assertEqual(verify_pip_bundle(self.bundle)['bundle_type'], 'pip')
@@ -108,7 +120,8 @@ class PipPayloadTests(unittest.TestCase):
             self.assertEqual(extract_archive(archive, destination).name, 'offline-pip')
             self.assertEqual(verify_pip_bundle(destination / 'offline-pip'), self.manifest)
             report = json.loads((self.bundle / 'test-report.json').read_text())
-            for key, value in [('network_mode', 'bridge'), ('exit_code', 1), ('dependency_check', False), ('installed_versions', {})]:
+            for key, value in [('network_mode', 'bridge'), ('exit_code', 1), ('exit_code', False),
+                               ('dependency_check', False), ('installed_versions', {})]:
                 with self.subTest(key=key):
                     write_json(self.bundle / 'test-report.json', {**report, key: value})
                     write_checksums(self.bundle)
@@ -129,6 +142,25 @@ class PipPayloadTests(unittest.TestCase):
         write_checksums(self.bundle)
         with patch.object(engine, 'load_tools'), self.assertRaisesRegex(ValueError, 'lock disagree'):
             engine.verify_payload(self.bundle)
+
+    def test_matching_omissions_are_not_validation_evidence(self):
+        report = json.loads((self.bundle / 'test-report.json').read_text())
+        for key in ('base_image', 'runtime_image', 'python_full_version'):
+            manifest = json.loads(json.dumps(self.manifest))
+            (manifest['target'] if key == 'python_full_version' else manifest).pop(key)
+            write_json(self.bundle / 'manifest.json', manifest)
+            write_json(self.bundle / 'test-report.json', {k: v for k, v in report.items() if k != key})
+            write_checksums(self.bundle)
+            with (self.subTest(key=key), patch.object(engine, 'load_tools'),
+                  self.assertRaisesRegex(BuildError, 'evidence')):
+                verify_pip_bundle(self.bundle)
+
+    def test_standalone_pip_rejects_unreadable_tree_and_invalid_approval(self):
+        with (patch.object(Path, 'iterdir', side_effect=PermissionError('cannot scan')),
+              self.assertRaises(PermissionError)):
+            engine.verify_checksums(self.bundle)
+        with self.assertRaisesRegex(ValueError, 'boolean'):
+            engine.install(self.bundle, {}, 'a'*64, 'false', False)
 
     def test_archive_mixed_roots_rejected(self):
         listing = 'Type = 7z\n----------\nPath = offline-apt/a\nSize = 1\n\nPath = offline-pip/b\nSize = 1\n'
@@ -201,6 +233,21 @@ class PipPermissionTests(unittest.TestCase):
 
 
 class PipBuildFailureTests(unittest.TestCase):
+    def test_workspace_and_diagnostic_failures_preserve_original_error(self):
+        with (tempfile.TemporaryDirectory() as temp,
+              patch('offline_apt_builder.pip_build.check_host'), patch('offline_apt_builder.pip_build.sevenzip'),
+              patch('offline_apt_builder.pip_build.tempfile.mkdtemp', side_effect=OSError('no workspace'))):
+            request = PipBuildRequest(('requests',), Path(temp))
+            with self.assertRaisesRegex(BuildError, 'no workspace') as caught:
+                build_pip(request)
+            report = json.loads(caught.exception.report.read_text())
+            self.assertEqual(report['status'], 'FAILED')
+            self.assertIn('preflight', report['stage_seconds'])
+            with (patch('offline_apt_builder.build.write_json', side_effect=OSError('report disk full')),
+                  self.assertRaisesRegex(BuildError, 'no workspace') as caught):
+                build_pip(request)
+            self.assertIsNone(caught.exception.report)
+
     def test_interrupted_download_and_disk_full_keep_no_payload(self):
         failures = [ConnectionResetError('Download connection interrupted'), OSError(errno.ENOSPC, 'No space left on device')]
         for failure in failures:

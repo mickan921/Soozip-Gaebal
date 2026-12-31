@@ -3,12 +3,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import stat
 import subprocess
 import sys
+import tempfile
 
 from .models import BuildError
-from .repository import sha256
+from .repository import inventory, sha256, tree
 
 
 def sevenzip() -> str:
@@ -38,19 +38,6 @@ def run7(args: list[str], *, cwd=None) -> str:
     if process.returncode:
         raise BuildError(f'7-Zip failed (exit {process.returncode}): {output[-4000:]}')
     return output
-
-
-def inventory(root: Path) -> dict[str, str]:
-    result = {}
-    for path in sorted(root.rglob('*')):
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            raise BuildError(f'Unsafe bundle entry: {path.name}')
-        relative = path.relative_to(root).as_posix()
-        if not re.fullmatch(r'[A-Za-z0-9_+.,@%:= /#~-]+', relative):
-            raise BuildError(f'Unsupported bundle filename: {relative!r}')
-        result[relative] = sha256(path) if path.is_file() else 'directory'
-    return result
 
 
 def parse_listing(output: str) -> dict[str, tuple[bool, int]]:
@@ -115,16 +102,22 @@ def extract_archive(archive: Path, destination: Path, *, check_suffix=True) -> P
     required = sum(size for _, size in entries.values()) + 64 * 1024**2
     if shutil.disk_usage(destination).free < required:
         raise BuildError(f'Extraction requires at least {required:,} free bytes.')
-    run7(['t', '-p', '--', str(archive)])
-    run7(['x', '-y', '-p', '-o' + str(destination), '--', str(archive)])
-    actual = inventory(destination)
-    expected_files = {name for name, (directory, _) in entries.items() if not directory}
-    if {name for name, value in actual.items() if value != 'directory'} != expected_files:
-        raise BuildError('Extracted contents disagree with the archive listing.')
-    for name in expected_files:
-        if (destination / name).stat().st_size != entries[name][1]:
-            raise BuildError('Extracted file size mismatch.')
-    return destination / PurePosixPath(next(iter(entries))).parts[0]
+    # Extraction itself verifies CRCs. Keep incomplete data private on any
+    # error, including a corrupt late member or cancellation.
+    root = PurePosixPath(next(iter(entries))).parts[0]
+    with tempfile.TemporaryDirectory(dir=destination) as scratch:
+        run7(['x', '-y', '-p', '-o' + scratch, '--', str(archive)])
+        actual = tree(Path(scratch))
+        # Some writers omit explicit directory records.
+        expected = dict(entries)
+        for name in entries:
+            for parent in PurePosixPath(name).parents:
+                if parent.parts:
+                    expected.setdefault(str(parent), (True, 0))
+        if actual != expected:
+            raise BuildError('Extracted contents or sizes disagree with the archive listing.')
+        (Path(scratch) / root).rename(destination / root)
+    return destination / root
 
 
 def verify_sidecar(archive: Path) -> None:
